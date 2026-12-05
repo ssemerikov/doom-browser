@@ -526,6 +526,59 @@ def c_face(page) -> None:
           f"{back} vs {centre}")
 
 
+def c_audio(page) -> None:
+    """The music scheduler: it keeps time, M silences it, and each map retunes it.
+
+    Nothing in a headless run can hear any of this, so the observable is the
+    scheduler's own step counter. That is enough to catch the two failure modes
+    that matter: a clock that stops, and a clock that runs at the wrong rate.
+    """
+    page.evaluate("window.__game.debug.clearKeys()")
+    page.keyboard.press("Shift")           # any gesture satisfies the autoplay policy
+    page.wait_for_timeout(150)
+    state = page.evaluate("window.__game.debug.audio()")["state"]
+    if not check("the audio context runs after a gesture", state == "running",
+                 f"state={state}"):
+        return
+
+    def steps(ms: int) -> tuple[int, int]:
+        a = page.evaluate("window.__game.debug.audio()")["step"]
+        page.wait_for_timeout(ms)
+        return a, page.evaluate("window.__game.debug.audio()")["step"]
+
+    # A 16th note at 132bpm is 0.114s, so ~8.8 per second. The window is wide
+    # on purpose: this measures the scheduler, not the sound card's clock.
+    a, b = steps(1000)
+    rate = b - a
+    check("the music scheduler keeps time", 4 <= rate <= 16,
+          f"{rate} sixteenths in 1s, expected ~8.8")
+
+    page.keyboard.press("m")
+    page.wait_for_timeout(80)
+    check("M reports the mute", page.evaluate("window.__game.debug.audio()")["muted"])
+    a, b = steps(400)
+    check("M silences the music", a == b, f"{a} -> {b}")
+
+    page.keyboard.press("m")
+    page.wait_for_timeout(80)
+    a, b = steps(400)
+    check("M brings it back", b > a, f"{a} -> {b}")
+
+    # The roots and tempo are data; a table that drifted out of range would show
+    # up here as an undefined root rather than as a wrong note nobody can hear.
+    page.evaluate("window.__game.debug.setLevel(0)")
+    page.wait_for_timeout(120)
+    slow = page.evaluate("window.__game.debug.audio()")
+    page.evaluate("window.__game.debug.setLevel(4)")
+    page.wait_for_timeout(120)
+    fast = page.evaluate("window.__game.debug.audio()")
+    check("each map tunes the riff darker and faster",
+          fast["root"] < slow["root"] and fast["tempo"] > slow["tempo"],
+          f"map0 {slow['root']}/{slow['tempo']} -> map4 {fast['root']}/{fast['tempo']}")
+
+    page.evaluate("window.__game.debug.setLevel(0)")
+
+
 def c_perf(page) -> None:
     """The frame rate under software rasterisation, over a few seconds of play."""
     page.evaluate("window.__game.debug.setLevel(0)")
@@ -831,6 +884,7 @@ def main() -> int:
             c_pixels(page)
             c_picker(page)
             c_face(page)
+            c_audio(page)
             c_movement(page)
             c_arrow_turn(page)
             c_collision(page)

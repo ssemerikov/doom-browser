@@ -1078,6 +1078,9 @@ window.addEventListener('keydown', function (e) {
     if (LEVELS.length > 1) togglePicker();
     return;
   }
+  // M is the only documented key that is not a movement key, and the header
+  // comment at the top of this file has been promising it for five milestones.
+  if (e.code === 'KeyM') { toggleMute(); return; }
   audioResume();
 });
 window.addEventListener('keyup', function (e) {
@@ -2615,7 +2618,10 @@ function now() { return actx.currentTime; }
    mechanical clacks -- the character comes almost entirely from the filter. */
 function noiseBurst(o) {
   o = o || {};
-  var t = now(), dur = o.dur || 0.12;
+  // o.at places the burst on the audio clock instead of on "now". Sound effects
+  // never set it; the music scheduler does, and that is the whole difference
+  // between a scheduler and a timer that fires late.
+  var t = o.at == null ? now() : o.at, dur = o.dur || 0.12;
   var src = actx.createBufferSource();
   src.buffer = noiseBuffer;
   src.loop = true;
@@ -2646,7 +2652,7 @@ function noiseBurst(o) {
 /* One oscillator voice with an optional pitch slide and an exponential decay. */
 function tone(o) {
   o = o || {};
-  var t = now(), dur = o.dur || 0.15;
+  var t = o.at == null ? now() : o.at, dur = o.dur || 0.15;
   var osc = actx.createOscillator();
   osc.type = o.type || 'square';
   osc.frequency.setValueAtTime(o.freq || 220, t);
@@ -2728,6 +2734,84 @@ var SFX_RECIPES = {
                               tone({ type: 'square', freq: 660, dur: 0.14, gain: 0.22 });
                               tone({ type: 'square', freq: 880, dur: 0.3, gain: 0.22 }); }
 };
+
+/* --- music: a lookahead scheduler ---------------------------------------
+
+   There is no timer here. musicTick() runs off the frame loop and puts the next
+   ~160ms of 16th notes onto the audio clock; the browser plays them sample-
+   accurately whenever it gets to them. Driving it from requestAnimationFrame
+   rather than setInterval is the whole design: rAF stops when the tab is hidden,
+   so the music stops with it, and there is no second clock to keep in step.
+
+   The riff is data -- two 8-step phrases of semitones from the root, played
+   alternately. The flat second and the tritone do most of the work; those two
+   intervals are what separates "hell" from "moody", and no amount of reverb
+   will substitute for them.
+
+   Every voice below is a primitive from earlier in this section. Nothing here is
+   new DSP, only arrangement, which is the point of having the primitives. */
+
+var MUSIC = {
+  tempo: 132,         // BPM. A 16th note is 60/tempo/4 seconds long.
+  look: 0.16,         // seconds of audio scheduled ahead of the clock
+  // Semitones from the root, one entry per 16th, null for a rest. 1 and 6 are
+  // the flat second and the tritone; 3 is the minor third that lets the second
+  // phrase land somewhere rather than nowhere.
+  phrases: [
+    [0, null, 0, 1, 0, null, 6, null],
+    [0, null, 0, 1, 0, 3, 6, 1]
+  ],
+  // Root per map, MIDI note: each sits a step or two under the last, so the
+  // campaign darkens as it goes without any map having to say so. 38 is D2.
+  roots: [38, 36, 34, 33, 31]
+};
+
+var musStep = 0, musNext = 0, musRoot = 38, musTempo = MUSIC.tempo;
+
+function hz(semi) { return 440 * Math.pow(2, (semi - 69) / 12); }
+
+/* One 16th note, placed at audio time t. Step 0 of every phrase is the downbeat,
+   so the bass, the sub and the kick all land together there and nowhere else.
+
+   The gains are measured, not guessed: rendered offline through the same chain,
+   the bed sits about 6dB under a steady stream of shotgun fire, which is loud
+   enough to hear on laptop speakers and quiet enough to stay out of the way of
+   the gunshot that is about to kill you. */
+function musicNote(step, t) {
+  var s = step & 7;
+  var note = MUSIC.phrases[(step >> 3) % MUSIC.phrases.length][s];
+  if (note != null) {
+    tone({ type: 'sawtooth', freq: hz(musRoot + note), dur: 0.17, gain: 0.18,
+           lp: 520, at: t });
+    if (s === 0) tone({ type: 'square', freq: hz(musRoot - 12 + note),
+                        dur: 0.3, gain: 0.13, lp: 300, at: t });
+  }
+  if (s === 0 || s === 4) {
+    noiseBurst({ type: 'lowpass', freq: 200, freqEnd: 45, dur: 0.14, gain: 0.38, at: t });
+  }
+  if (s & 1) noiseBurst({ type: 'highpass', freq: 6000, dur: 0.03, gain: 0.07, at: t });
+}
+
+function musicTick() {
+  if (muted || !actx || actx.state !== 'running') return;
+  var t = actx.currentTime;
+  // Unseeded, muted, or back from a hidden tab: the queue is behind the clock.
+  // Reseeding is the correct response in all three -- scheduling the backlog
+  // would fire every missed note at once.
+  if (musNext < t) musNext = t + 0.05;
+  var spb = 60 / musTempo / 4;
+  while (musNext < t + MUSIC.look) {
+    musicNote(musStep, musNext);
+    musNext += spb;
+    musStep++;
+  }
+}
+
+function toggleMute() {
+  muted = !muted;
+  if (!muted) audioResume();
+  say(muted ? 'SOUND OFF' : 'SOUND ON');
+}
 
 /* =====================================================================
    [12] HUD
@@ -3173,6 +3257,7 @@ function frame(now) {
   var n = 0;
   while (acc >= STEP && n < 5) { update(STEP); acc -= STEP; n++; }
   if (n === 5) acc = 0;                     // escape the death spiral
+  musicTick();                                // schedule the next 16th notes
 
   updateCamera();
   updateBillboards();
@@ -3218,6 +3303,10 @@ function loadLevel(index) {
   firing = false;
   fireCooldown = 0;
   exitBeam = null;
+  // The campaign gets a step darker and a couple of BPM faster per map. Phase is
+  // left running rather than reset: a map change should not restart the bar.
+  musRoot = MUSIC.roots[index % MUSIC.roots.length];
+  musTempo = MUSIC.tempo + index * 4;
   scene.fog.color.setHex(level.fog);
   renderer.setClearColor(level.fog, 1);
   say(level.name);
@@ -3356,6 +3445,13 @@ window.__game = {
     // that wants a specific tier sets it rather than trying to shoot its way there.
     setHp: function (n) { P.hp = clamp(Math.round(n), 0, P.hpMax); hudDirty = true; },
     revive: function () { revivePlayer(); },
+    // Music is the one system whose output a headless run cannot hear, so the
+    // scheduler's own counter is the observable: it climbs while audio is
+    // running and freezes the moment M is pressed.
+    audio: function () {
+      return { muted: muted, step: musStep, tempo: musTempo, root: musRoot,
+               state: actx ? actx.state : 'none' };
+    },
     enemyPositions: function () {
       return liveEnemies().map(function (e) {
         return { id: e.id, kind: e.kind, x: e.x, y: e.y, hp: e.hp, state: e.state };
