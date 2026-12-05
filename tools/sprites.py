@@ -88,6 +88,20 @@ def compose(frame: list[str]) -> list[str]:
     return ["".join(c or EMPTY for c in row) for row in out]
 
 
+BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+
+
+def strip_block_comments(src: str) -> str:
+    """Remove /* ... */ prose before parsing.
+
+    Explanatory comments live inside these tables, and a comment that quotes a
+    single character ('b') is indistinguishable from a row of art to the row
+    regex. Replacing the span with the same number of newlines keeps line
+    numbers meaningful in anything that reports a position.
+    """
+    return BLOCK_COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"), src)
+
+
 TABLES = ("SPRITE_ART", "ITEM_ART")
 
 
@@ -106,7 +120,7 @@ def tables(src: str) -> list[tuple[str, str]]:
 
 def main() -> int:
     want = set(sys.argv[1:]) or None
-    src = SRC.read_text()
+    src = strip_block_comments(SRC.read_text())
     found = 0
     for tname, block in tables(src):
         for kind, body in entries(block):

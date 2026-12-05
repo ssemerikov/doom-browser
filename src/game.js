@@ -97,10 +97,10 @@ var LEVELS = [
     rows: [
       '########################################',
       '#p.....................................#',
-      '#........#........#........#...........#',
+      '#....i...#........#...i....#...........#',
       '#........#........#........#...........#',
       '#...D....#...D....#...D....#...........#',
-      '#........#........#........#...........#',
+      '#........#........#........#.....d.....#',
       '#........#........#........#...........#',
       '####.#####.########.########.###########',
       '#......................................#',
@@ -111,7 +111,7 @@ var LEVELS = [
       '#......................................#',
       '#####.############.############.########',
       '#......................................#',
-      '#........#........#........#...........#',
+      '#....i...#...z....#........#...........#',
       '#........#........#........#...........#',
       '#...x....#...z.....#...D....z..........#',
       '########################################'
@@ -128,7 +128,7 @@ var CHAR_LEGEND = {
   '.': 'floor', ',': 'mud', '~': 'lava', '_': 'void',
   'D': 'door', 'S': 'secret', 'L': 'locked',
   'p': 'start', 'x': 'exit', 'l': 'light',
-  'z': 'enemy:grunt', 'i': 'enemy:imp', 'd': 'enemy:demon', 'c': 'enemy:boss',
+  'z': 'enemy:grunt', 'i': 'enemy:imp', 'd': 'enemy:demon', 'c': 'enemy:baron',
   'h': 'item:health', 'H': 'item:healthbig',
   'a': 'item:shells', 'A': 'item:cells',
   'r': 'item:armor', 'R': 'item:armorbig',
@@ -354,6 +354,13 @@ function disposeLevel() {
   items.length = 0;
   props.length = 0;
   exitBeam = null;
+  // In-flight fireballs die with the level. The shared plane geometry is torn
+  // down by the traverse below, so drop the reference rather than reuse a
+  // disposed buffer -- rebuild it on the next level.
+  projectiles.length = 0;
+  PROJ_GEO = null;
+  flowDist = null;
+  flowT = 0;
   if (!levelGroup) return;
   levelGroup.traverse(function (o) {
     if (o.geometry) o.geometry.dispose();
@@ -511,6 +518,12 @@ function updateCamera() {
    roll the sprite with the player's pitch, which looks wrong the moment you
    look up; Doom's sprites stay upright and simply rotate to face you. */
 function updateBillboards() {
+  // Fireballs are flat planes, so they need the same yaw-only facing as the
+  // enemy sprites or they vanish edge-on halfway across the room.
+  for (var j = 0; j < projectiles.length; j++) {
+    var pb = projectiles[j];
+    pb.mesh.rotation.set(0, Math.atan2(P.x - pb.x, P.y - pb.y), 0);
+  }
   for (var i = 0; i < enemies.length; i++) {
     var e = enemies[i];
     e.mesh.rotation.set(0, Math.atan2(P.x - e.x, P.y - e.y), 0);
@@ -573,26 +586,57 @@ document.addEventListener('mousemove', function (e) {
    and no transparency blowups.
    ===================================================================== */
 
+/* One table drives every kind. A kind is melee-only, ranged-only, or both;
+   `shot` names the projectile it throws, `null` for a brawler. Numbers are
+   deliberately spread wide -- a fight where every enemy hits for the same
+   amount and dies at the same rate is three enemies wearing one sprite. */
 var ENEMY_DEFS = {
   grunt: {
     name: 'GRUNT', hp: 20, radius: 0.34, speed: 1.9,
-    wakeRange: 16, meleeRange: 1.05, meleeDmg: [4, 9],
-    windup: 0.28, painChance: 0.5, painStun: 0.2,
+    wakeRange: 16, meleeRange: 1.05, meleeDmg: [4, 9], atkCd: 1.1,
+    windup: 0.28, painChance: 0.5, painStun: 0.2, painMax: 3,
     sprite: 'grunt', spriteH: 1.05
+  },
+  imp: {
+    name: 'IMP', hp: 34, radius: 0.34, speed: 1.7,
+    wakeRange: 18, meleeRange: 1.05, meleeDmg: [3, 8], atkCd: 1.4,
+    windup: 0.35, painChance: 0.4, painStun: 0.18, painMax: 3,
+    shot: { speed: 7.5, dmg: [6, 15], range: 11, cool: 1.8, radius: 0.22 },
+    sprite: 'imp', spriteH: 1.0
+  },
+  demon: {
+    name: 'DEMON', hp: 80, radius: 0.46, speed: 3.1,
+    wakeRange: 14, meleeRange: 1.25, meleeDmg: [9, 18], atkCd: 0.85,
+    windup: 0.22, painChance: 0.25, painStun: 0.14, painMax: 2,
+    sprite: 'demon', spriteH: 1.15
+  },
+  baron: {
+    name: 'BARON', hp: 420, radius: 0.55, speed: 1.35,
+    wakeRange: 24, meleeRange: 1.6, meleeDmg: [14, 28], atkCd: 1.3,
+    windup: 0.45, painChance: 0.1, painStun: 0.1, painMax: 1,
+    shot: { speed: 6.0, dmg: [12, 26], range: 14, cool: 2.4, radius: 0.34 },
+    sprite: 'baron', spriteH: 1.7
   }
 };
 
 var enemies = [];
 var stats = { kills: 0, shots: 0, hits: 0, dmgDealt: 0, dmgTaken: 0 };
 
+/* Monotonic, never reset by loadLevel. An enemy's id is the only way to follow
+   one specific creature across frames from outside the engine -- identity by
+   position is meaningless the moment it starts moving. */
+var enemySeq = 1;
+
 function makeEnemy(kind, wx, wz) {
   var def = ENEMY_DEFS[kind];
   if (!def) throw new Error('no enemy def "' + kind + '"');
   var e = {
+    id: enemySeq++,
     kind: kind, def: def,
     x: wx, y: wz,                 // .y is the grid row == world z
     hp: def.hp, state: 'idle', t: 0,
     atkCd: 0, windup: 0, painT: 0, flash: 0, deadT: 0,
+    painBurst: 0,
     mesh: null
   };
   var art = SPRITE_ART[def.sprite];
@@ -654,13 +698,15 @@ function hurtEnemy(e, dmg) {
   e.flash = 1;
   stats.dmgDealt += dmg;
   if (e.hp <= 0) { killEnemy(e); return; }
-  // A hit always wakes the thing, and usually staggers it.
+  // A hit always wakes the thing, and usually staggers it -- but only a few
+  // times per burst, or a chaingun holds it frozen.
   e.state = 'chase';
-  if (Math.random() < e.def.painChance) {
+  if (Math.random() < e.def.painChance && e.painBurst < e.def.painMax) {
     e.state = 'pain';
     e.painT = e.def.painStun;
+    e.painBurst++;
   }
-  sfx('hit');
+  sfx('hitFlesh', panOf(e.x, e.y));
 }
 
 function killEnemy(e) {
@@ -668,13 +714,198 @@ function killEnemy(e) {
   e.deadT = 0;
   e.hp = 0;
   stats.kills++;
-  sfx('death');
+  sfx('killPop', panOf(e.x, e.y));
   e.mesh.material.map = getSpriteTex(e.def.sprite, 1);
   e.mesh.material.needsUpdate = true;
 }
 
-/* M2 AI: direct seek with per-axis wall sliding. M4 replaces the seek with
-   a BFS flow field; the state machine and attack telegraph stay. */
+/* --- flow field ------------------------------------------------------
+   A BFS over the whole grid from the player's cell, 4 times a second.
+
+   Direct seek is optimal while an enemy can see the player and useless
+   when it cannot: it piles into whichever corner the wall makes. The field
+   answers "which neighbour is one step closer to the player" for every
+   cell, so an alerted enemy always has somewhere to go -- which is also
+   what Doom does. Monsters know where you are once they wake up.
+
+   8-connected, but a diagonal step is only taken when both orthogonal
+   neighbours are open. Without that check the field would happily route
+   enemies through a corner that collision (radius 0.30) does not allow,
+   and they would grind against it forever. */
+var FLOW_DX = [1, -1, 0, 0, 1, 1, -1, -1];
+var FLOW_DZ = [0, 0, 1, -1, 1, -1, 1, -1];
+var flowDist = null;
+var flowQueue = null;
+var flowT = 0;
+var FLOW_INTERVAL = 0.25;
+
+function recomputeFlow() {
+  var L = currentLevel;
+  if (!L) return;
+  var w = L.w, h = L.h, n = w * h;
+  if (!flowDist || flowDist.length !== n) {
+    flowDist = new Int32Array(n);
+    flowQueue = new Int32Array(n);
+  }
+  var dist = flowDist;
+  dist.fill(-1);
+  var sx = Math.floor(P.x), sz = Math.floor(P.y);
+  if (sx < 0 || sz < 0 || sx >= w || sz >= h || isSolid(sx, sz)) return;
+  var queue = flowQueue;
+  var head = 0, tail = 0;
+  dist[sz * w + sx] = 0;
+  queue[tail++] = sz * w + sx;
+  while (head < tail) {
+    var cur = queue[head++];
+    var cx = cur % w, cz = (cur - cx) / w;
+    var d = dist[cur] + 1;
+    for (var k = 0; k < 8; k++) {
+      var nx = cx + FLOW_DX[k], nz = cz + FLOW_DZ[k];
+      if (nx < 0 || nz < 0 || nx >= w || nz >= h) continue;
+      if (isSolid(nx, nz)) continue;
+      if (FLOW_DX[k] && FLOW_DZ[k] && (isSolid(nx, cz) || isSolid(cx, nz))) continue;
+      var ni = nz * w + nx;
+      if (dist[ni] >= 0) continue;
+      dist[ni] = d;
+      queue[tail++] = ni;
+    }
+  }
+}
+
+/* Unit vector toward the player for an enemy that cannot see them, or null
+   when the field has no better answer (unreachable cell, already home). */
+function flowDir(e) {
+  var L = currentLevel;
+  if (!flowDist || !L) return null;
+  var w = L.w;
+  var cx = Math.floor(e.x), cz = Math.floor(e.y);
+  if (cx < 0 || cz < 0 || cx >= w || cz >= L.h) return null;
+  var here = flowDist[cz * w + cx];
+  if (here < 0) return null;
+  var best = here, bx = -1, bz = -1;
+  for (var k = 0; k < 8; k++) {
+    var nx = cx + FLOW_DX[k], nz = cz + FLOW_DZ[k];
+    if (nx < 0 || nz < 0 || nx >= w || nz >= L.h) continue;
+    var d = flowDist[nz * w + nx];
+    if (d >= 0 && d < best) { best = d; bx = nx; bz = nz; }
+  }
+  if (bx < 0) return null;
+  var tx = bx + 0.5 - e.x, tz = bz + 0.5 - e.y;
+  var len = Math.sqrt(tx * tx + tz * tz);
+  if (len < 1e-6) return null;
+  return { x: tx / len, z: tz / len };
+}
+
+/* --- projectiles -------------------------------------------------------
+   Enemy fireballs are NOT hitscan. A slow bolt you can strafe is the entire
+   difference between an imp pack and a grunt pack, and it is what makes
+   cover mean something. One shared geometry, one material per projectile
+   look, alphaTest so they stay in the opaque queue like every other sprite. */
+var projectiles = [];
+var PROJ_GEO = null;
+
+function glowTexture(size, stops) {
+  var c = document.createElement('canvas');
+  c.width = c.height = size;
+  var g = c.getContext('2d');
+  var grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  for (var i = 0; i < stops.length; i++) grad.addColorStop(stops[i][0], stops[i][1]);
+  g.fillStyle = grad;
+  g.fillRect(0, 0, size, size);
+  var tex = new T.CanvasTexture(c);
+  tex.magFilter = T.NearestFilter;      // chunky, matches the rest of the art
+  tex.minFilter = T.NearestFilter;
+  tex.generateMipmaps = false;
+  return tex;
+}
+
+function makeProjectile(e, tx, tz) {
+  var shot = e.def.shot;
+  if (!PROJ_GEO) PROJ_GEO = new T.PlaneGeometry(1, 1);
+  var dx = tx - e.x, dz = tz - e.y;
+  var len = Math.sqrt(dx * dx + dz * dz) || 1;
+  // A little spread so a pack does not land in one perfect line.
+  var a = (Math.random() - 0.5) * 0.14;
+  var ca = Math.cos(a), sa = Math.sin(a);
+  var ux = dx / len, uz = dz / len;
+  var mat = new T.MeshBasicMaterial({
+    map: glowTexture(32, [[0, '#fff6d8'], [0.45, '#ffd24a'], [0.8, '#e8631f'], [1, 'rgba(140,31,20,0)']]),
+    alphaTest: 0.4, transparent: false, side: T.DoubleSide
+  });
+  var m = new T.Mesh(PROJ_GEO, mat);
+  m.frustumCulled = false;
+  var s = shot.radius * 2;
+  m.scale.set(s, s, s);
+  m.position.set(e.x, 0.55, e.y);
+  levelGroup.add(m);
+  projectiles.push({
+    x: e.x, y: e.y, vx: (ux * ca - uz * sa) * shot.speed,
+    vz: (ux * sa + uz * ca) * shot.speed,
+    dmg: shot.dmg, r: shot.radius, life: 4, mesh: m
+  });
+}
+
+function dropProjectile(i) {
+  var p = projectiles[i];
+  levelGroup.remove(p.mesh);
+  p.mesh.material.dispose();             // each bolt owns its texture
+  projectiles.splice(i, 1);
+}
+
+function updateProjectiles(dt) {
+  for (var i = projectiles.length - 1; i >= 0; i--) {
+    var p = projectiles[i];
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vz * dt;
+    var hitPlayer = !playerDead &&
+      (p.x - P.x) * (p.x - P.x) + (p.y - P.y) * (p.y - P.y) < (p.r + 0.3) * (p.r + 0.3);
+    if (p.life <= 0 || hitPlayer || isSolid(Math.floor(p.x), Math.floor(p.y))) {
+      if (hitPlayer && !playerDead) {
+        hurtPlayer(p.dmg[0] + Math.floor(Math.random() * (p.dmg[1] - p.dmg[0] + 1)));
+        sfx('boom', panOf(p.x, p.y));
+      }
+      dropProjectile(i);
+    }
+  }
+}
+
+/* One attack, resolved at release time rather than at windup time: the player
+   has had the whole windup to step aside, and a hit that lands anyway would
+   feel arbitrary. Returns whether it connected. */
+function releaseAttack(e, dist, sees) {
+  var shot = e.def.shot;
+  if (dist <= e.def.meleeRange && sees) {
+    var lo = e.def.meleeDmg[0], hi = e.def.meleeDmg[1];
+    hurtPlayer(lo + Math.floor(Math.random() * (hi - lo + 1)));
+    sfx('claw', panOf(e.x, e.y));
+    return true;
+  }
+  if (shot && sees && dist <= shot.range) {
+    makeProjectile(e, P.x, P.y);
+    sfx('fireball', panOf(e.x, e.y));
+    return true;
+  }
+  return false;
+}
+
+/* Gunfire is audible through walls, and this is what makes the flow field
+   load-bearing rather than decorative. An enemy woken by noise can never see
+   the player, so direct seek would pile it into the nearest corner and grind;
+   the field is the only thing that walks it across the map to reach you.
+   Doom does the same, and it is why a shotgun shot is a commitment. */
+function alertNoise(wx, wz, radius) {
+  var r2 = radius * radius;
+  for (var i = 0; i < enemies.length; i++) {
+    var e = enemies[i];
+    if (e.state !== 'idle') continue;
+    var dx = e.x - wx, dz = e.y - wz;
+    if (dx * dx + dz * dz > r2) continue;
+    e.state = 'chase';
+    sfx('sight', panOf(e.x, e.y));
+  }
+}
+
 function updateEnemies(dt) {
   var px = P.x, pz = P.y;
   for (var i = enemies.length - 1; i >= 0; i--) {
@@ -691,7 +922,12 @@ function updateEnemies(dt) {
     var sees = dist < e.def.wakeRange && losClear(e.x, e.y, px, pz);
 
     if (e.state === 'idle') {
-      if (sees || dist < 4) e.state = 'chase';
+      if (sees || dist < 4) {
+        e.state = 'chase';
+        // The wake-up cry is the player's warning that something is coming.
+        // Hearing it is worth more than seeing it.
+        sfx(dist > 12 ? 'growl' : 'sight', panOf(e.x, e.y));
+      }
       continue;
     }
     if (e.state === 'pain') {
@@ -700,30 +936,36 @@ function updateEnemies(dt) {
       continue;
     }
 
-    // attack: wind up, then land the blow if the player is still in range
+    // Attack: wind up, then decide again at release. A ranged kind must be
+    // allowed to start a windup from outside its own melee range, or an imp
+    // would only ever throw fireballs at a player standing on its head.
     if (e.windup > 0) {
       e.windup -= dt;
       if (e.windup <= 0) {
-        if (dist <= e.def.meleeRange + 0.35 && sees) {
-          var lo = e.def.meleeDmg[0], hi = e.def.meleeDmg[1];
-          hurtPlayer(lo + Math.floor(Math.random() * (hi - lo + 1)));
-        }
-        sfx('claw');
-        e.atkCd = 1.1;
+        if (!releaseAttack(e, dist, sees)) e.atkCd = 0.3;   // whiffed: retry soon
       }
       continue;
     }
 
     e.atkCd -= dt;
-    if (dist <= e.def.meleeRange) {
-      if (e.atkCd <= 0) { e.windup = e.def.windup; e.atkCd = 1.1; }
+    // Pain stagger is capped per burst: without a cap a fast-firing weapon
+    // can hold an enemy in pain forever, which is not difficulty, it is a bug.
+    e.painBurst = Math.max(0, e.painBurst - dt * 0.7);
+
+    var shot = e.def.shot;
+    var inReach = dist <= e.def.meleeRange;
+    var inFire = !!shot && sees && dist <= shot.range;
+    if (inReach || inFire) {
+      if (e.atkCd <= 0) { e.windup = e.def.windup; e.atkCd = shot ? shot.cool : e.def.atkCd; }
       continue;
     }
-    if (!sees && dist > e.def.meleeRange) continue;    // stay put, unseen
 
-    // seek: normalise toward the player, slide along walls
+    // Straight at the player when visible; follow the field when not. An
+    // alerted enemy keeps coming even through walls -- that is Doom.
     var nx = dx / dist, nz = dz / dist;
-    var np = moveCircle(e.x, e.y, nx * e.def.speed * dt, nz * e.def.speed * dt, e.def.radius);
+    var dir = sees ? null : flowDir(e);
+    if (!dir) dir = { x: nx, z: nz };
+    var np = moveCircle(e.x, e.y, dir.x * e.def.speed * dt, dir.z * e.def.speed * dt, e.def.radius);
     e.x = np.x; e.y = np.y;
   }
 }
@@ -788,6 +1030,9 @@ function tryFire() {
   fireCooldown = w.cooldown;
   stats.shots++;
   sfx(w.sfx);
+  // A shot is heard, not just seen. The radius is the weapon's own reach, cut
+  // off so the plasma rifle does not wake the entire map from across it.
+  alertNoise(P.x, P.y, Math.min(w.range, 16));
   hudDirty = true;
 
   var base = aimDir();
@@ -1355,11 +1600,199 @@ var SPRITE_ART = {
       '.fffffff',
       '........'
     ]
+  ],
+
+  /* Imp: tan and brown, two horns, hunched. At 16px a face is not readable,
+     so the horns carry the identity: they are the widest thing at the top of
+     the silhouette and the only cue that survives being 40px tall on screen.
+     Eyes sit at half-index 6 with half[7] empty -- mirroring then puts one
+     eye at 6 and one at 9 with the generated outline between them. */
+  imp: [
+    [
+      '...w....',
+      '..ww....',
+      '..wwhhhh',
+      '...hhhhh',
+      '...hhhy.',
+      '...hhhhh',
+      '...hhsss',
+      '....hhhh',
+      '.ddhhhhh',
+      '.dbhhbbh',
+      '.dbhhbbh',
+      '..dhhhhh',
+      '..bbbbbh',
+      '..bbbbbh',
+      '..dbbbbh',
+      '....sss.',
+      '....sss.',
+      '....sss.',
+      '....sss.',
+      '....sss.',
+      '...ssss.',
+      '...ssss.',
+      '...ssss.',
+      '...ssss.'
+    ],
+    // frame 1: corpse
+    [
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '...bbbb.',
+      '.bbbbbbb',
+      'dddddddd',
+      '.ddddddd',
+      '........'
+    ]
+  ],
+
+  /* Demon: the one kind that fills its cell. Magenta-red bulk, horns swept
+     straight out to the sprite edges rather than up, and a white tooth-line
+     across the jaw -- the teeth are what make the lower half read as a mouth
+     instead of a blob. */
+  demon: [
+    [
+      '.w......',
+      'www.....',
+      '.wwbbbb.',
+      '..wbbbb.',
+      '..bbbbbb',
+      '..bbbbyb',
+      '..bbbwww',
+      '..bbbbbb',
+      '.dbbbbbd',
+      'dbbbbbbd',
+      'dbbbbbbd',
+      'dbbbbbbd',
+      'dbbbbbbd',
+      '.dbbbbbd',
+      '..dbbbbd',
+      '..dbbbbd',
+      '..dbbbbd',
+      '..dbbbbd',
+      '..dbbbbd',
+      '..sss...',
+      '..sss...',
+      '..sss...',
+      '.ssss...',
+      '.ssss...'
+    ],
+    // frame 1: corpse
+    [
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '..bbbb..',
+      '.bbbbbbb',
+      'dddddddd',
+      '.ddddddd',
+      '........'
+    ]
+  ],
+
+  /* Baron: the boss, and the tallest thing in the level at spriteH 1.7.
+     Green, because every other kind is warm -- hue, not shape, is what makes
+     a boss read as a different tier. Broad shoulders that run to the sprite
+     edges, a pinched waist, short dark legs. */
+  baron: [
+    [
+      '.w......',
+      '.ww.....',
+      '.wwgggg.',
+      '..gggggg',
+      '..gggygg',
+      '..gggggg',
+      '..gggwww',
+      '.lllllll',
+      '.lllllll',
+      '.lllllll',
+      '..dggggd',
+      '..dggggd',
+      '..dggggd',
+      '..dggggd',
+      '..dggggd',
+      '..dggggd',
+      '..dggggd',
+      '..dggggd',
+      '..dggggd',
+      '..ddd...',
+      '..ddd...',
+      '..ddd...',
+      '.dddd...',
+      '.dddd...'
+    ],
+    // frame 1: corpse
+    [
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '........',
+      '..gggg..',
+      '.ggggggg',
+      'dddddddd',
+      '.ddddddd',
+      '........'
+    ]
   ]
 };
 
+/* One hue family per enemy, warm-to-cool as the threat rises. Letters mean
+   different things in each palette on purpose: the art is written against its
+   own palette, so 'b' is a body tone for the imp and a body tone for the
+   demon without the two having to agree on a colour. */
 var SPRITE_PAL = {
-  grunt: { s: '#5f1c1c', f: '#b23a2c', h: '#e8705a', y: '#ffd24a', w: '#efe4d2' }
+  grunt: { s: '#5f1c1c', f: '#b23a2c', h: '#e8705a', y: '#ffd24a', w: '#efe4d2' },
+  imp:   { s: '#2a1108', d: '#5a2c14', b: '#8a4a22', h: '#c8763c', y: '#ffd24a', w: '#e8dcc0' },
+  demon: { s: '#2a0c14', d: '#5c1a28', b: '#a03448', y: '#ffe9a0', w: '#efe4d2' },
+  baron: { s: '#141c0e', d: '#2c3c1a', g: '#5a7a3a', l: '#9ab86a', y: '#c8ff4a', w: '#efe4d2' }
 };
 var SPRITE_OUTLINE = '#08050a';
 
@@ -1470,6 +1903,18 @@ function sfx(name, pan) {
   try { SFX_RECIPES[name] && SFX_RECIPES[name](pan || 0); } catch (e) { /* never let audio break a frame */ }
 }
 
+/* Stereo placement for something at a world position: project the offset onto
+   the view's right vector. Forward is (-sin yaw, -cos yaw), so right is
+   (cos yaw, -sin yaw). HRTF would be marginally nicer and costs more than it
+   gives for a sound source that is always a flat sprite in a flat room. */
+function panOf(wx, wz) {
+  var dx = wx - P.x, dz = wz - P.y;
+  var d = Math.sqrt(dx * dx + dz * dz);
+  if (d < 1e-3) return 0;
+  var rx = Math.cos(P.yaw), rz = -Math.sin(P.yaw);
+  return clamp((dx * rx + dz * rz) / d, -1, 1) * 0.85;
+}
+
 /* --- synthesis primitives ------------------------------------------------
    Everything below is built from these two. A recipe is 2-6 lines, so an
    enemy kind or weapon can be added as data rather than as DSP code. */
@@ -1570,6 +2015,19 @@ var SFX_RECIPES = {
   killPop:  function (pan) { noiseBurst({ type: 'lowpass', freq: 1600, freqEnd: 90, dur: 0.3, gain: 0.4, pan: pan });
                               tone({ type: 'sawtooth', freq: 300, freqEnd: 50, dur: 0.26, gain: 0.24, pan: pan }); },
 
+  // --- enemies --- a kind is told apart by pitch, not by a new algorithm:
+  // the same two primitives at three octaves read as three creatures.
+  sight:    function (pan) { tone({ type: 'sawtooth', freq: 150, freqEnd: 420, dur: 0.3, gain: 0.26, lp: 1200, pan: pan });
+                              noiseBurst({ type: 'bandpass', freq: 600, freqEnd: 1600, q: 3, dur: 0.28, gain: 0.14, pan: pan }); },
+  growl:    function (pan) { tone({ type: 'sawtooth', freq: 95, freqEnd: 60, dur: 0.42, gain: 0.3, lp: 700, pan: pan });
+                              noiseBurst({ type: 'lowpass', freq: 500, freqEnd: 160, dur: 0.4, gain: 0.2, pan: pan }); },
+  claw:     function (pan) { noiseBurst({ type: 'bandpass', freq: 2400, freqEnd: 400, q: 1.4, dur: 0.13, gain: 0.34, pan: pan });
+                              tone({ type: 'square', freq: 220, freqEnd: 70, dur: 0.1, gain: 0.18, pan: pan }); },
+  fireball: function (pan) { tone({ type: 'sawtooth', freq: 520, freqEnd: 120, dur: 0.24, gain: 0.28, lp: 2000, pan: pan });
+                              noiseBurst({ type: 'bandpass', freq: 1400, freqEnd: 300, q: 1.2, dur: 0.22, gain: 0.2, pan: pan }); },
+  boom:     function (pan) { noiseBurst({ type: 'lowpass', freq: 1800, freqEnd: 60, dur: 0.5, gain: 0.5, pan: pan });
+                              tone({ type: 'sawtooth', freq: 110, freqEnd: 30, dur: 0.45, gain: 0.34, lp: 500, pan: pan }); },
+
   // --- world ---
   doorOpen: function (pan) { tone({ type: 'sawtooth', freq: 90, freqEnd: 260, dur: 0.5, gain: 0.22, lp: 1400, pan: pan });
                               noiseBurst({ type: 'bandpass', freq: 500, freqEnd: 1800, q: 2, dur: 0.5, gain: 0.14, pan: pan }); },
@@ -1620,7 +2078,12 @@ var fpsSamples = [], fps = 0;
 function update(dt) {
   clock += dt;
   if (!playerDead) updatePlayer(dt);
+  // The field is repainted before the enemies read it, so nobody chases last
+  // tick's geometry. 4 Hz is plenty: the player crosses a cell in ~0.2s.
+  flowT -= dt;
+  if (flowT <= 0) { flowT = FLOW_INTERVAL; recomputeFlow(); }
   updateEnemies(dt);
+  updateProjectiles(dt);
   updateItems(dt, clock);
   updateDoors(dt);
   if (!playerDead) checkExit();
@@ -1711,7 +2174,7 @@ window.__game = {
   get errors() { return bootErrors.slice(); },
   get player() {
     return { x: P.x, y: P.y, yaw: P.yaw, pitch: P.pitch,
-             hp: P.hp, ammo: P.ammo, armor: P.armor,
+             hp: P.hp, ammo: P.ammo, armor: P.armor, dead: playerDead,
              weapon: weapon, keys: { red: P.keys.red, blue: P.keys.blue } };
   },
   get level() {
@@ -1757,7 +2220,17 @@ window.__game = {
       P.yaw = Math.atan2(-(x - P.x), -(y - P.y));
       P.pitch = 0;
     },
-    spawnEnemy: function (kind, x, y) { return !!makeEnemy(kind, x, y); },
+    spawnEnemy: function (kind, x, y) {
+      var e = makeEnemy(kind, x, y);
+      return e ? e.id : null;
+    },
+    // The balance table, so a check can reason about real reach instead of
+    // hard-coding a number that silently drifts out of sync with the game.
+    enemyDef: function (kind) {
+      var d = ENEMY_DEFS[kind];
+      if (!d) return null;
+      return { hp: d.hp, wakeRange: d.wakeRange, meleeRange: d.meleeRange, shot: d.shot };
+    },
     // let tests find things instead of guessing map coordinates
     itemPositions: function () {
       return items.map(function (it) { return { kind: it.kind, x: it.x, y: it.y }; });
@@ -1768,8 +2241,20 @@ window.__game = {
     hurtPlayer: function (n) { hurtPlayer(n); },
     revive: function () { revivePlayer(); },
     enemyPositions: function () {
-      return liveEnemies().map(function (e) { return { kind: e.kind, x: e.x, y: e.y, hp: e.hp }; });
+      return liveEnemies().map(function (e) {
+        return { id: e.id, kind: e.kind, x: e.x, y: e.y, hp: e.hp, state: e.state };
+      });
     },
+    projectilePositions: function () {
+      return projectiles.map(function (p) { return { x: p.x, y: p.y }; });
+    },
+    // The BFS field as a flat row-major array; -1 is unreachable. Tests assert
+    // routing through it without having to know how it is stored.
+    flowField: function () {
+      if (!flowDist || !currentLevel) return null;
+      return Array.prototype.slice.call(flowDist);
+    },
+    alertNoise: function (x, y, r) { alertNoise(x, y, r == null ? 16 : r); },
     // Contact sheet of every authored sprite, drawn through the real
     // getSpriteTex pipeline at an integer scale. Level geometry, camera and
     // lighting all get in the way of judging 16px art; this does not.

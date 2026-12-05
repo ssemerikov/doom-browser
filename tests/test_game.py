@@ -325,6 +325,158 @@ def c_content(page) -> None:
           overlay["text"])
 
 
+def c_ai(page) -> None:
+    """M4: every kind exists, the flow field routes a blind enemy, fireballs bite."""
+    page.evaluate("window.__game.debug.clearKeys()")
+
+    # --- every enemy kind spawns, and dies --------------------------------
+    # makeEnemy throws on an unknown kind, so a missing SPRITE_ART entry or a
+    # legend/def mismatch surfaces here rather than as a black rectangle.
+    kinds = page.evaluate("""() => {
+        const g = window.__game;
+        const L = g.level;
+        let spot = null;
+        for (let y = 1; y < L.h - 1 && !spot; y++)
+            for (let x = 1; x < L.w - 1 && !spot; x++)
+                if (!g.isSolidAt(x, y) && !g.isSolidAt(x, y - 1)) spot = {x, y};
+        const out = {};
+        for (const k of ['grunt', 'imp', 'demon', 'baron']) {
+            try {
+                g.debug.spawnEnemy(k, spot.x + 0.5, spot.y + 0.5);
+            } catch (e) { out[k] = 'threw: ' + e.message; continue; }
+            const found = g.debug.enemyPositions().filter(e => e.kind === k);
+            out[k] = found.length ? {n: found.length, hp: found[0].hp} : 'did not spawn';
+        }
+        return out;
+    }""")
+    for k in ("grunt", "imp", "demon", "baron"):
+        check(f"enemy kind '{k}' spawns", isinstance(kinds.get(k), dict), str(kinds.get(k)))
+    check("enemy kinds have distinct hit points",
+          len({v["hp"] for v in kinds.values() if isinstance(v, dict)}) == len(kinds),
+          str(kinds))
+
+    # --- the flow field routes an enemy that cannot see the player ----------
+    # This is the whole point of the field. Find a spot where the enemy is
+    # close enough to wake but a wall blocks line of sight, then confirm it
+    # still closes distance. A greedy seeker would stall against that wall.
+    routed = page.evaluate("""() => {
+        const g = window.__game;
+        const L = g.level;
+        const solid = (x, y) => g.isSolidAt(x, y);
+        // reachable open cells, flood filled from the player start
+        let start = null;
+        for (let y = 1; y < L.h - 1 && !start; y++)
+            for (let x = 1; x < L.w - 1 && !start; x++)
+                if (!solid(x, y)) start = [x, y];
+        if (!start) return null;
+        const seen = new Set([start[1] * L.w + start[0]]);
+        const q = [start];
+        for (let i = 0; i < q.length; i++) {
+            const [x, y] = q[i];
+            for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+                const nx = x + dx, ny = y + dy;
+                if (nx < 0 || ny < 0 || nx >= L.w || ny >= L.h) continue;
+                if (solid(nx, ny)) continue;
+                const key = ny * L.w + nx;
+                if (seen.has(key)) continue;
+                seen.add(key); q.push([nx, ny]);
+            }
+        }
+        // the player's own cell: pick one whose distance to every candidate is
+        // inside wake range but not line-of-sight visible
+        const px = start[0] + 0.5, py = start[1] + 0.5;
+        g.debug.teleport(px, py);
+        let best = null;
+        for (const key of seen) {
+            const x = key % L.w, y = (key - x) / L.w;
+            const d = Math.hypot(x + 0.5 - px, y + 0.5 - py);
+            if (d < 4 || d > 14) continue;
+            if (g.losClear(x + 0.5, y + 0.5, px, py)) continue;
+            if (!best || d > best.d) best = {x: x + 0.5, y: y + 0.5, d};
+        }
+        if (!best) return null;
+        // Spawn before the noise. alertNoise() wakes whoever is already alive,
+        // so alerting first leaves the creature we care about sitting in 'idle'
+        // while some map-spawned bystander does the walking -- and the check
+        // then measures whichever grunt happens to be nearest, which is often
+        // one already stuck in melee range and therefore never moving.
+        const id = g.debug.spawnEnemy('grunt', best.x, best.y);
+        g.debug.alertNoise(best.x, best.y, 16);
+        return {id: id, start: Math.hypot(best.x - px, best.y - py)};
+    }""")
+    if not check("found a blind-but-reachable cell to route from", routed is not None, str(routed)):
+        return
+    # Follow the one enemy we placed, by id, and measure it the way the field
+    # measures it: by its own BFS distance to the player. Straight-line distance
+    # is the wrong ruler here -- level 1's rooms are separated by dividing walls,
+    # so the route out of the enemy's room detours, and Euclidean distance can
+    # rise for a second or two while the enemy is making real progress toward
+    # you. The field distance falling is the actual claim being tested.
+    def field_dist():
+        return page.evaluate("""(id) => {
+            const g = window.__game, L = g.level;
+            const f = g.debug.flowField();
+            if (!f) return null;
+            for (const e of g.debug.enemyPositions()) {
+                if (e.id !== id) continue;
+                return {d: f[Math.floor(e.y) * L.w + Math.floor(e.x)], state: e.state};
+            }
+            return null;
+        }""", routed["id"])
+    a = field_dist()
+    page.wait_for_timeout(1500)
+    b = field_dist()
+    check("the flow field walks a blind enemy toward the player",
+          a is not None and b is not None and b["state"] == "chase" and b["d"] < a["d"],
+          f"field distance {a and a['d']} -> {b and b['d']} (state {b and b['state']})")
+
+    # --- fireballs -------------------------------------------------------
+    # An imp at range with line of sight must eventually put a bolt in the
+    # player. Nothing about this is guaranteed by the melee path, so it is
+    # checked on its own.
+    page.evaluate("window.__game.debug.clearKeys()")
+    fired = page.evaluate("""() => {
+        const g = window.__game;
+        const imp = g.debug.enemyDef('imp');
+        if (!imp || !imp.shot) return null;
+        // hurtPlayer() returns early on a corpse, so a player who died to the
+        // melee check above would fail this one for an unrelated reason.
+        g.debug.revive();
+        const p = g.player;
+        const R = imp.shot.range;
+        for (let y = 1; y < g.level.h - 1; y++) {
+            for (let x = 1; x < g.level.w - 1; x++) {
+                const ix = x + 0.5, iy = y + 0.5;
+                const d = Math.hypot(ix - p.x, iy - p.y);
+                // 2 cells clear of melee reach, so nothing that lands here can
+                // be a claw -- and inside shot range, or the imp never shoots.
+                if (d < 2 || d > R - 1) continue;
+                if (g.isSolidAt(ix, iy)) continue;
+                // LOS from where the imp will actually stand, not from a cell
+                // next to it: an imp that cannot see the player stays 'idle'
+                // forever and the check measures a silence it did not cause.
+                if (!g.losClear(ix, iy, p.x, p.y)) continue;
+                g.debug.spawnEnemy('imp', ix, iy);
+                return {at: [ix, iy], d: +d.toFixed(2), taken: g.stats.dmgTaken};
+            }
+        }
+        return null;
+    }""")
+    if check("found a firing lane for an imp", fired is not None, str(fired)):
+        page.wait_for_timeout(4000)
+        taken1 = page.evaluate("window.__game.stats.dmgTaken")
+        check("an imp's fireball damages the player", taken1 > fired["taken"],
+              f"damage taken {fired['taken']} -> {taken1}")
+
+    # bolts do not survive the level: this is the dispose/leak story for the
+    # projectile system, and the only place it can be observed
+    bolts = page.evaluate("window.__game.debug.projectilePositions().length")
+    page.evaluate("window.__game.debug.setLevel(0)")
+    page.wait_for_timeout(300)
+    bolts2 = page.evaluate("window.__game.debug.projectilePositions().length")
+    check("reloading a level clears in-flight fireballs", bolts2 == 0, f"{bolts} -> {bolts2}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="substring filter on check name")
@@ -348,6 +500,7 @@ def main() -> int:
             c_collision(page)
             c_combat(page)
             c_content(page)
+            c_ai(page)
             page.wait_for_timeout(300)
             page.screenshot(path=str(SHOTS / "m1-graybox.png"))
         finally:
