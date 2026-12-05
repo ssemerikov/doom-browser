@@ -1,0 +1,219 @@
+/* HELLGRID -- all styling. Theme colours come from custom properties so a
+   level theme can re-tint the whole HUD by swapping :root vars. */
+
+:root {
+  --bg: #0a0608;
+  --ink: #d8cfc0;
+  --hot: #ff3b1f;
+  --warn: #ffb400;
+  --cool: #58c8ff;
+  --panel: #14090c;
+  --edge: #3a1218;
+  --hud-h: 64px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  overflow: hidden;
+  font-family: ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  -webkit-font-smoothing: none;
+}
+
+#app {
+  position: fixed;
+  inset: 0;
+  display: block;
+}
+
+/* ---- 3D viewport ---- */
+#gl {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: crosshair;
+}
+
+/* ---- pixel-art overlays ---- */
+#gun, #face {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  pointer-events: none;
+}
+
+#gun {
+  position: absolute;
+  left: 50%;
+  bottom: var(--hud-h);
+  transform: translateX(-50%);
+  width: 320px;
+  height: 200px;
+}
+
+#face {
+  position: absolute;
+  left: 50%;
+  bottom: var(--hud-h);
+  transform: translateX(-50%);
+  width: 64px;
+  height: 64px;
+  display: none; /* revealed once the status face is drawn */
+}
+
+/* ---- status bar ---- */
+#hud {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--hud-h);
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  background: linear-gradient(#1b0d11, #0d0507);
+  border-top: 2px solid var(--edge);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.slot {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border-right: 1px solid #241016;
+  line-height: 1;
+}
+
+.slot.wide { flex: 3 1 0; }
+
+.slot b {
+  font-size: 26px;
+  font-weight: 700;
+  color: var(--ink);
+  text-shadow: 0 0 8px rgba(255, 59, 31, 0.35);
+}
+
+.slot i {
+  font-style: normal;
+  font-size: 9px;
+  letter-spacing: 2px;
+  color: #7a6a60;
+  margin-top: 4px;
+}
+
+.slot.flash b { color: var(--hot); }
+
+/* ---- full-screen overlays: title / picker / intermission / death ---- */
+#overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  background: radial-gradient(ellipse at center, rgba(20, 5, 8, 0.82), rgba(4, 2, 3, 0.96));
+  text-align: center;
+  padding: 24px;
+}
+
+#overlay.hidden { display: none; }
+
+#overlay h1 {
+  margin: 0;
+  font-size: clamp(34px, 9vw, 92px);
+  letter-spacing: 0.14em;
+  color: var(--hot);
+  text-shadow: 0 0 24px rgba(255, 59, 31, 0.55), 0 4px 0 #2a0508;
+}
+
+#overlay h2 {
+  margin: 0;
+  font-size: clamp(14px, 2.4vw, 22px);
+  letter-spacing: 0.3em;
+  color: #9a887c;
+  font-weight: 400;
+}
+
+#overlay p {
+  margin: 0;
+  max-width: 62ch;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #8d7d72;
+}
+
+#overlay .row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+button.lv, button.go {
+  font: inherit;
+  font-size: 14px;
+  letter-spacing: 0.1em;
+  color: var(--ink);
+  background: #1e0c11;
+  border: 1px solid var(--edge);
+  padding: 10px 16px;
+  cursor: pointer;
+  min-width: 150px;
+}
+
+button.lv:hover, button.go:hover {
+  background: #34121a;
+  border-color: var(--hot);
+  color: #fff;
+}
+
+button.lv:disabled { opacity: 0.35; cursor: not-allowed; }
+
+button.lv canvas {
+  display: block;
+  margin: 0 auto 6px;
+  image-rendering: pixelated;
+  background: #0a0507;
+  border: 1px solid #2a1016;
+}
+
+/* ---- debug readout ---- */
+#perf {
+  position: absolute;
+  top: 6px;
+  left: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #6f8f6f;
+  pointer-events: none;
+  white-space: pre;
+  text-shadow: 0 1px 2px #000;
+}
+
+#perf.hidden { display: none; }
+
+/* optional CRT scanline look -- pure CSS, no postprocessing */
+body.crt #app::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0) 2px,
+    rgba(0, 0, 0, 0.22) 3px,
+    rgba(0, 0, 0, 0.22) 4px
+  );
+  mix-blend-mode: multiply;
+}

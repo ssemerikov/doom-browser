@@ -1,0 +1,4 @@
+.venv/
+tests/.working-flags.json
+tests/shots/*.log
+__pycache__/

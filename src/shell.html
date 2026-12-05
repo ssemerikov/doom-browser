@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HELLGRID</title>
+<style>
+<!--__CSS__-->
+</style>
+</head>
+<body>
+<div id="app">
+  <canvas id="gl"></canvas>
+
+  <!-- weapon + status face are DOM overlays, not in-scene: no near-plane
+       clipping, no fog tint, no FOV distortion -->
+  <canvas id="gun" width="320" height="200"></canvas>
+  <canvas id="face" width="64" height="64"></canvas>
+
+  <div id="hud">
+    <div class="slot" id="slot-ammo"><b id="v-ammo">0</b><i>AMMO</i></div>
+    <div class="slot" id="slot-health"><b id="v-health">100</b><i>HEALTH</i></div>
+    <div class="slot" id="slot-armor"><b id="v-armor">0</b><i>ARMOR</i></div>
+    <div class="slot" id="slot-keys"><b id="v-keys">--</b><i>KEYS</i></div>
+    <div class="slot wide" id="slot-msg"><b id="v-msg">&nbsp;</b></div>
+  </div>
+
+  <div id="overlay" class="hidden"></div>
+  <div id="perf"></div>
+</div>
+
+<script id="three-lib">
+<!--__THREE__-->
+</script>
+<script id="game">
+<!--__GAME__-->
+</script>
+</body>
+</html>
