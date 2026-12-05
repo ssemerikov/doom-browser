@@ -37,7 +37,7 @@ results: list[tuple[str, bool, str]] = []
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
     results.append((name, ok, detail))
-    print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  -- {detail}" if detail else ""))
+    print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  -- {detail}" if not ok and detail else ""))
     return ok
 
 
@@ -118,6 +118,83 @@ def c_pixels(page) -> None:
           f"stddev={stats['stddev']:.1f} {stats['w']}x{stats['h']}")
 
 
+def c_movement(page) -> None:
+    """WASD moves the player, and never inside geometry."""
+    page.evaluate("window.__game.debug.clearKeys()")
+    # Find a cell with open floor ahead in -Z (forward at yaw 0). Teleporting
+    # somewhere that faces a wall would "pass" for the wrong reason.
+    ok_spot = page.evaluate("""() => {
+        const g = window.__game;
+        for (let y = 2; y < 40; y++) for (let x = 2; x < 40; x++) {
+            if (!g.isSolidAt(x, y) && !g.isSolidAt(x, y - 1) && !g.isSolidAt(x, y - 2)) {
+                g.debug.teleport(x + 0.5, y + 0.5);
+                return true;
+            }
+        }
+        return false;
+    }""")
+    if not check("found open floor to walk on", ok_spot):
+        return
+    before = page.evaluate("window.__game.player")
+    page.keyboard.down("w")
+    page.wait_for_timeout(600)
+    page.keyboard.up("w")
+    page.wait_for_timeout(150)
+    after = page.evaluate("window.__game.player")
+    moved = ((after["x"] - before["x"]) ** 2 + (after["y"] - before["y"]) ** 2) ** 0.5
+    inside = page.evaluate("window.__game.isSolidAt(window.__game.player.x, window.__game.player.y)")
+    check("W moves player > 0.5 cells", moved > 0.5, f"moved={moved:.2f}")
+    check("movement never enters geometry", not inside, "player is inside a solid cell")
+
+    # strafe
+    page.evaluate("window.__game.debug.teleport(2.5, 8.5)")
+    s0 = page.evaluate("window.__game.player")
+    page.keyboard.down("d")
+    page.wait_for_timeout(400)
+    page.keyboard.up("d")
+    s1 = page.evaluate("window.__game.player")
+    check("D strafes", abs(s1["x"] - s0["x"]) + abs(s1["y"] - s0["y"]) > 0.2,
+          f"dx={s1['x']-s0['x']:.2f} dy={s1['y']-s0['y']:.2f}")
+
+
+def c_arrow_turn(page) -> None:
+    page.evaluate("window.__game.debug.clearKeys()")
+    y0 = page.evaluate("window.__game.player.yaw")
+    page.keyboard.down("ArrowRight")
+    page.wait_for_timeout(400)
+    page.keyboard.up("ArrowRight")
+    y1 = page.evaluate("window.__game.player.yaw")
+    check("ArrowRight turns the view", abs(y1 - y0) > 0.1, f"dyaw={y1-y0:.3f}")
+
+
+def c_collision(page) -> None:
+    """Walking into a wall must stop dead, not tunnel or NaN."""
+    # find a solid cell adjacent to open floor and press into it for 1s
+    page.evaluate("window.__game.debug.clearKeys()")
+    found = page.evaluate("""() => {
+        const g = window.__game;
+        for (let y = 1; y < 40; y++) for (let x = 1; x < 40; x++) {
+            if (g.isSolidAt(x, y) && !g.isSolidAt(x, y + 1) && !g.isSolidAt(x + 1, y)) {
+                g.debug.teleport(x + 0.5, y + 1.5);
+                return {x, y};
+            }
+        }
+        return null;
+    }""")
+    if not check("found a wall to walk into", found is not None, str(found)):
+        return
+    page.evaluate("window.__game.cfg.fwdSpeed = 6")
+    page.keyboard.down("w")
+    page.wait_for_timeout(1000)
+    page.keyboard.up("w")
+    page.evaluate("window.__game.cfg.fwdSpeed = 4.2")
+    p = page.evaluate("window.__game.player")
+    finite = p["x"] == p["x"] and p["y"] == p["y"]
+    inside = page.evaluate("window.__game.isSolidAt(window.__game.player.x, window.__game.player.y)")
+    check("player position stays finite", finite, str(p))
+    check("wall blocks the player", not inside, f"ended inside at {p['x']:.2f},{p['y']:.2f}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="substring filter on check name")
@@ -136,7 +213,11 @@ def main() -> int:
             c_webgl(page)
             c_console(page, console_errors)
             c_pixels(page)
-            page.screenshot(path=str(SHOTS / "m0-pipeline.png"))
+            c_movement(page)
+            c_arrow_turn(page)
+            c_collision(page)
+            page.wait_for_timeout(300)
+            page.screenshot(path=str(SHOTS / "m1-graybox.png"))
         finally:
             browser.close()
 
