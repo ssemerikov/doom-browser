@@ -55,29 +55,33 @@ SPEC = {}
 # hangs further right than the barrel does -- the offset is what stops it reading
 # as a bell.
 SPEC['pistol'] = [
-    run(20, 23, 'm', 'kk'), run(20, 23, 'm', 'kk'),      # bore
-    run(20, 23, 'm', 'kk'),
-    run(20, 23, 'm'), run(20, 23, 'm'), run(20, 23, 'm'),  # barrel
-    run(18, 25, 'm'), run(18, 25, 'm'),                  # slide
-    run(18, 25, 'm'), run(18, 25, 'm'),
-    run(20, 24, 'm'), run(20, 24, 'm'),                  # frame, stepped in
+    run(19, 24, 'm', 'kk'), run(19, 24, 'm', 'kk'),      # bore
+    run(19, 24, 'm', 'kk'),
+    run(19, 24, 'm'), run(19, 24, 'm'), run(19, 24, 'm'),  # barrel
+    run(17, 26, 'm'), run(17, 26, 'm'),                  # slide
+    run(17, 26, 'm'), run(17, 26, 'm'),
+    run(19, 24, 'm'), run(19, 24, 'm'),                  # frame, stepped in
     run(16, 27, 'o'), run(16, 27, 'o'),                  # grip
     run(16, 27, 'o'), run(16, 27, 'o'), run(16, 27, 'o'),
     run(16, 27, 'd'), run(16, 27, 'd'),
 ]
 
 # The shotgun pushes further right still and keeps its barrel narrow for over half
-# the sprite. The barrel is 'k', so it reads as a hole rather than as a lit tube
-# -- that is the single thing that separates it from the pistol at a glance.
+# the sprite. It used to be authored in 'k', on the theory that a hole reads
+# differently from a tube; in practice a 4px run of near-black between two dark
+# rims is just a black bar, so the barrel is mid metal like the pistol's and the
+# two separate on size and position instead: the shotgun is wider, sits further
+# right, and spends six scanlines on its wood fore-end.
 SPEC['shotgun'] = [
-    run(22, 25, 'k', 'k'), run(22, 25, 'k', 'k'),
-    run(22, 25, 'k', 'k'), run(22, 25, 'k', 'k'),        # dark bore
-    run(22, 25, 'k', 'k'), run(22, 25, 'k', 'k'),
-    run(22, 25, 'k'), run(22, 25, 'k'),                  # barrel
-    run(20, 27, 'k'), run(20, 27, 'k'), run(20, 27, 'k'),  # pump
+    run(21, 26, 'm', 'kk'), run(21, 26, 'm', 'kk'),      # bore
+    run(21, 26, 'm', 'kk'), run(21, 26, 'm', 'kk'),
+    run(21, 26, 'm'), run(21, 26, 'm'),                  # barrel
+    run(21, 26, 'm'), run(21, 26, 'm'),
+    run(19, 28, 'm'), run(19, 28, 'm'),                  # pump
+    run(19, 28, 'm'), run(19, 28, 'm'),
     run(16, 29, 'o'), run(16, 29, 'o'),                  # wood fore-end
     run(16, 29, 'o'), run(16, 29, 'o'),
-    run(16, 29, 'o'), run(16, 29, 'o'), run(16, 29, 'o'),
+    run(16, 29, 'o'), run(16, 29, 'o'),
     run(16, 29, 'd'),
 ]
 
@@ -112,15 +116,31 @@ SPEC['plasma'] = [
 ]
 
 
+# A run's right flank is always 'd'; its left flank is one value BRIGHTER than its
+# body. The dark edge is the generated version of "a cylinder seen end on is dark
+# at its rim"; the lit edge is what stops a narrow run being two dark rims around
+# a slot -- which is to say a black bar. Without it the pistol and the shotgun
+# render as silhouettes and only the plasma gun, authored in bright blue, reads
+# as an object.
+LIT = {'m': 'l', 'o': 'O', 'c': 'l'}
+
+
 def place(x0, x1, fill, slot):
     """Render one run as a 32-char row.
 
-    The outer two columns of every run are shaded 'd'. That is generated rather
-    than authored because it is the same idea on every run -- a cylinder seen end
-    on is dark at its edges -- and authoring it per run would only invite drift.
+    The flanks are generated rather than authored because it is the same idea on
+    every run, and authoring it per run would only invite drift.
     """
     w = x1 - x0 + 1
-    body = [('d' if i in (0, w - 1) else fill) for i in range(w)]
+    lit = LIT.get(fill)
+    body = []
+    for i in range(w):
+        if i == w - 1:
+            body.append('d')
+        elif i == 0 and lit:
+            body.append(lit)
+        else:
+            body.append(fill)
     if slot:
         sx = (w - len(slot)) // 2
         for i, ch in enumerate(slot):

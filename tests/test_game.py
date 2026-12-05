@@ -783,6 +783,31 @@ def c_ai(page) -> None:
     check("reloading a level clears in-flight fireballs", bolts2 == 0, f"{bolts} -> {bolts2}")
 
 
+def capture_shots(page) -> None:
+    """Archive the campaign: the boot screen, one frame per map, the death screen.
+
+    Every behavioural check can pass on a map that looks wrong -- a texture that
+    reads as static, a corridor with no ceiling, a room lit flat. Nothing else in
+    the suite looks at a picture, so this is where a human gets to. The frames are
+    overwritten on every run, which is the point: a stale frame in shots/ is a
+    lie, and the only archive worth keeping is the one the suite just made.
+    """
+    page.evaluate("window.__game.debug.clearKeys()")
+    page.evaluate("window.__game.debug.revive()")
+    page.evaluate("document.getElementById('overlay').classList.add('hidden')")
+
+    n = page.evaluate("window.__game.debug.validateMaps().length")
+    for i in range(n):
+        page.evaluate(f"window.__game.debug.setLevel({i})")
+        page.wait_for_timeout(450)         # let a frame render, and the eye adapt
+        name = page.evaluate("window.__game.level.name").lower()
+        page.screenshot(path=str(SHOTS / f"map-{i}-{name}.png"))
+
+    page.evaluate("window.__game.debug.hurtPlayer(9999)")
+    page.wait_for_timeout(350)
+    page.screenshot(path=str(SHOTS / "99-death.png"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="substring filter on check name")
@@ -798,6 +823,9 @@ def main() -> int:
         browser, ctx, page, console_errors = open_page(pw, flags)
         try:
             c_ready(page)
+            # The boot screen is the only frame that shows the controls to a human,
+            # and c_picker dismisses it a few lines later.
+            page.screenshot(path=str(SHOTS / "00-boot.png"))
             c_webgl(page)
             c_console(page, console_errors)
             c_pixels(page)
@@ -814,7 +842,7 @@ def main() -> int:
             c_ai(page)
             c_perf(page)
             page.wait_for_timeout(300)
-            page.screenshot(path=str(SHOTS / "m1-graybox.png"))
+            capture_shots(page)
         finally:
             browser.close()
 
