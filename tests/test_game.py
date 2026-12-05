@@ -195,6 +195,66 @@ def c_collision(page) -> None:
     check("wall blocks the player", not inside, f"ended inside at {p['x']:.2f},{p['y']:.2f}")
 
 
+def c_combat(page) -> None:
+    """Shooting must cost ammo and must kill things."""
+    page.evaluate("window.__game.debug.clearKeys()")
+    page.evaluate("window.__game.debug.teleport(2.5, 8.5)")
+
+    # 1. the real input path: holding Space fires
+    a0 = page.evaluate("window.__game.player.ammo")
+    page.keyboard.down(" ")
+    page.wait_for_timeout(500)
+    page.keyboard.up(" ")
+    page.wait_for_timeout(100)
+    a1 = page.evaluate("window.__game.player.ammo")
+    check("Space fires the weapon", a1 < a0, f"ammo {a0} -> {a1}")
+
+    # 2. a hit-scanned enemy dies and the kill counter moves.
+    # Find a cell with two open cells ahead of it in -Z, so the shot lane is
+    # genuinely clear -- aiming at a target behind a wall proves nothing.
+    page.evaluate("window.__game.debug.clearKeys()")
+    lane = page.evaluate("""() => {
+        const g = window.__game;
+        for (let y = 3; y < 39; y++) for (let x = 1; x < 39; x++) {
+            if (!g.isSolidAt(x, y) && !g.isSolidAt(x, y - 1) && !g.isSolidAt(x, y - 2)) {
+                g.debug.teleport(x + 0.5, y + 0.5);
+                g.debug.spawnEnemy('grunt', x + 0.5, y - 1.5);
+                return true;
+            }
+        }
+        return false;
+    }""")
+    if not check("found a clear shot lane", lane):
+        return
+    page.wait_for_timeout(60)
+    n0 = page.evaluate("window.__game.enemies")
+    k0 = page.evaluate("window.__game.stats.kills")
+    page.evaluate("window.__game.debug.aimAt(window.__game.player.x, window.__game.player.y - 2)")
+    for _ in range(12):
+        page.evaluate("window.__game.debug.fire()")
+        page.wait_for_timeout(40)
+    page.wait_for_timeout(200)
+    n1 = page.evaluate("window.__game.enemies")
+    k1 = page.evaluate("window.__game.stats.kills")
+    check("shooting kills an enemy", k1 > k0, f"kills {k0} -> {k1}")
+    check("dead enemy leaves the live set", n1 < n0, f"live {n0} -> {n1}")
+
+    # 3. LOS agrees with geometry: a wall between two cells is never clear
+    los = page.evaluate("""() => {
+        const g = window.__game;
+        let throughWall = 0, openPair = 0;
+        for (let y = 1; y < 39; y++) for (let x = 1; x < 39; x++) {
+            if (g.isSolidAt(x, y) && !g.isSolidAt(x - 1, y) && !g.isSolidAt(x + 1, y)) {
+                if (g.losClear(x - 1.5, y + 0.5, x + 1.5, y + 0.5)) throughWall++;
+            }
+            if (!g.isSolidAt(x, y) && !g.isSolidAt(x + 1, y)) openPair++;
+        }
+        return {throughWall, openPair};
+    }""")
+    check("LOS is blocked by walls", los["throughWall"] == 0, str(los))
+    check("LOS finds open pairs", los["openPair"] > 10, str(los))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="substring filter on check name")
@@ -216,6 +276,7 @@ def main() -> int:
             c_movement(page)
             c_arrow_turn(page)
             c_collision(page)
+            c_combat(page)
             page.wait_for_timeout(300)
             page.screenshot(path=str(SHOTS / "m1-graybox.png"))
         finally:

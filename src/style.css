@@ -112,6 +112,17 @@ html, body {
 
 .slot.flash b { color: var(--hot); }
 
+/* ---- damage flash ---- */
+#dmg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 260ms ease-out;
+  background: radial-gradient(ellipse at center,
+    rgba(255, 20, 10, 0) 35%, rgba(190, 12, 8, 0.75) 100%);
+}
+
 /* ---- full-screen overlays: title / picker / intermission / death ---- */
 #overlay {
   position: absolute;
