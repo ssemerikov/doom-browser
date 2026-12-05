@@ -201,12 +201,12 @@ def c_combat(page) -> None:
     page.evaluate("window.__game.debug.teleport(2.5, 8.5)")
 
     # 1. the real input path: holding Space fires
-    a0 = page.evaluate("window.__game.player.ammo")
+    a0 = page.evaluate("window.__game.player.ammo[window.__game.player.weapon]")
     page.keyboard.down(" ")
     page.wait_for_timeout(500)
     page.keyboard.up(" ")
     page.wait_for_timeout(100)
-    a1 = page.evaluate("window.__game.player.ammo")
+    a1 = page.evaluate("window.__game.player.ammo[window.__game.player.weapon]")
     check("Space fires the weapon", a1 < a0, f"ammo {a0} -> {a1}")
 
     # 2. a hit-scanned enemy dies and the kill counter moves.
@@ -255,6 +255,76 @@ def c_combat(page) -> None:
     check("LOS finds open pairs", los["openPair"] > 10, str(los))
 
 
+def c_content(page) -> None:
+    """M3: doors open, pickups apply, reaching the exit completes the level."""
+    page.evaluate("window.__game.debug.clearKeys()")
+
+    # --- doors: solid while shut, passable once open -----------------------
+    door = page.evaluate("""() => {
+        const g = window.__game;
+        const d = g.doors;
+        if (!d.length) return null;
+        return d[0];
+    }""")
+    if not check("map has doors", door is not None, str(door)):
+        return
+    shut = page.evaluate("window.__game.isSolidAt(...)".replace("...", f"{door['x']}, {door['y']}"))
+    check("a shut door is solid", shut, f"door at {door['x']},{door['y']} not solid")
+
+    page.evaluate(f"window.__game.debug.teleport({door['x']} + 0.5, {door['y']} + 1.5)")
+    page.wait_for_timeout(900)          # doors open in 0.5s, then we check
+    opened = page.evaluate(f"window.__game.doors.filter(d => d.x === {door['x']} && d.y === {door['y']})[0].open")
+    passable = page.evaluate(f"!window.__game.isSolidAt({door['x']}, {door['y']})")
+    check("standing at a door opens it", opened > 0.9, f"open={opened}")
+    check("an open door is passable", passable, "still solid at full open")
+
+    # --- pickups: walking over health raises hp ----------------------------
+    # Ask the game where the pickups actually are. Guessing map coordinates has
+    # burned this suite twice; a wrong guess passes for the wrong reason.
+    page.evaluate("window.__game.debug.hurtPlayer(40)")
+    hurt = page.evaluate("window.__game.player.hp")
+    heal = page.evaluate("""() => {
+        const g = window.__game;
+        const it = g.debug.itemPositions().find(i => i.kind === 'item:health');
+        if (!it) return null;
+        g.debug.teleport(it.x, it.y);
+        return g.items;
+    }""")
+    if not check("map has a health pickup", heal is not None, str(heal)):
+        return
+    page.wait_for_timeout(250)
+    hp = page.evaluate("window.__game.player.hp")
+    left = page.evaluate("window.__game.items")
+    check("walking over a pickup heals", hp > hurt, f"hp {hurt} -> {hp}")
+    check("the pickup is consumed", left < heal, f"items {heal} -> {left}")
+
+    # a weapon pickup switches weapon and brings its own ammo
+    swap = page.evaluate("""() => {
+        const g = window.__game;
+        const it = g.debug.itemPositions().find(i => i.kind === 'weapon:shotgun');
+        if (!it) return null;
+        g.debug.teleport(it.x, it.y);
+        return g.player;
+    }""")
+    if check("map has a shotgun pickup", swap is not None):
+        page.wait_for_timeout(250)
+        after = page.evaluate("window.__game.player")
+        check("picking up a weapon equips it", after["weapon"] == "shotgun", after["weapon"])
+        check("the weapon brings ammo", after["ammo"]["shotgun"] > 0, str(after["ammo"]))
+
+    # --- exit: reaching it completes the level ----------------------------
+    ex = page.evaluate("window.__game.debug.exitCell()")
+    page.evaluate(f"window.__game.debug.teleport({ex['x']} + 0.5, {ex['y']} + 0.5)")
+    page.wait_for_timeout(300)
+    overlay = page.evaluate("""() => {
+        const o = document.getElementById('overlay');
+        return {hidden: o.classList.contains('hidden'), text: o.textContent.slice(0, 40)};
+    }""")
+    check("reaching the exit completes the level", not overlay["hidden"], str(overlay))
+    check("the exit overlay offers a way on", "CONTINUE" in overlay["text"] or "COMPLETE" in overlay["text"],
+          overlay["text"])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="substring filter on check name")
@@ -277,6 +347,7 @@ def main() -> int:
             c_arrow_turn(page)
             c_collision(page)
             c_combat(page)
+            c_content(page)
             page.wait_for_timeout(300)
             page.screenshot(path=str(SHOTS / "m1-graybox.png"))
         finally:

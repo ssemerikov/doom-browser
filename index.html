@@ -346,7 +346,8 @@ var CFG = {
   far: 60,
   fogNear: 8,
   fogFar: 34,
-  bobAmp: 0.0              // DOOM bobs only the weapon; view bob off by default
+  bobAmp: 0.0,         // DOOM bobs only the weapon; view bob off by default
+  doorRange: 1.7        // how close before a door notices you
 };
 
 /* =====================================================================
@@ -623,6 +624,9 @@ function disposeLevel() {
   // their textures are page-lifetime cached art -- disposing those would make
   // every level load re-upload them.
   enemies.length = 0;
+  items.length = 0;
+  props.length = 0;
+  exitBeam = null;
   if (!levelGroup) return;
   levelGroup.traverse(function (o) {
     if (o.geometry) o.geometry.dispose();
@@ -646,6 +650,38 @@ function wallPattern(g, s, kind, rgb) {
       g.fillRect(0, y, s, 2);
       var off = (y / 16) % 2 ? 8 : 0;
       for (var x = off; x < s; x += 16) g.fillRect(x, y, 2, 16);
+    }
+  } else if (kind === 'grate') {
+    // punched plate: dark holes on a lit grid, rivet at every intersection
+    noiseFill(g, s, rgb, 0.4, 91);
+    for (var gy = 0; gy < s; gy += 16) {
+      for (var gx = 0; gx < s; gx += 16) {
+        g.fillStyle = 'rgba(0,0,0,0.78)';
+        g.beginPath(); g.arc(gx + 8, gy + 8, 5, 0, Math.PI * 2); g.fill();
+        g.fillStyle = 'rgba(255,255,255,0.16)';
+        g.fillRect(gx + 1, gy + 1, 3, 3);
+      }
+    }
+  } else if (kind === 'flesh') {
+    // mottled organic base, then veins walked at random
+    noiseFill(g, s, rgb, 0.9, 13);
+    var rnd = mulberry32(555);
+    g.lineWidth = 2;
+    for (var v = 0; v < 14; v++) {
+      var vx = rnd() * s, vy = rnd() * s;
+      g.strokeStyle = 'rgba(30,4,10,0.5)';
+      g.beginPath(); g.moveTo(vx, vy);
+      for (var k = 0; k < 6; k++) {
+        vx += (rnd() - 0.5) * 18; vy += (rnd() - 0.5) * 18;
+        g.lineTo(vx, vy);
+      }
+      g.stroke();
+    }
+    for (var b = 0; b < 10; b++) {
+      g.fillStyle = 'rgba(255,150,160,0.10)';
+      g.beginPath();
+      g.arc(rnd() * s, rnd() * s, 3 + rnd() * 6, 0, Math.PI * 2);
+      g.fill();
     }
   } else {
     noiseFill(g, s, rgb, 0.8, 17);
@@ -671,7 +707,10 @@ function wallPattern(g, s, kind, rgb) {
 var P = {
   x: 0, y: 0, yaw: 0, pitch: 0,
   vx: 0, vy: 0,
-  hp: 100, ammo: 50, armor: 0
+  hp: 100, hpMax: 100,
+  armor: 0, armorMax: 100,
+  ammo: { pistol: 50, shotgun: 0, chaingun: 0, plasma: 0 },
+  keys: { red: false, blue: false }
 };
 
 /* circle-vs-grid, resolved per axis: that ordering is what gives wall
@@ -1002,6 +1041,14 @@ function traceShot(ox, oz, dir) {
         return { kind: 'enemy', enemy: e, d: d, x: x, z: z };
       }
     }
+    // barrels sit in front of everything else at the same depth test
+    for (var p = 0; p < props.length; p++) {
+      var pr = props[p];
+      var bx = pr.x - x, bz = pr.y - z;
+      if (bx * bx + bz * bz < 0.32 * 0.32 && y >= 0 && y <= pr.def.h) {
+        return { kind: 'prop', prop: pr, d: d, x: x, z: z };
+      }
+    }
   }
   return { kind: 'none', d: 40 };
 }
@@ -1009,8 +1056,8 @@ function traceShot(ox, oz, dir) {
 function tryFire() {
   if (playerDead || fireCooldown > 0) return false;
   var w = WEAPONS[weapon];
-  if (P.ammo < w.per) { sfx('empty'); fireCooldown = 0.4; say('OUT OF AMMO'); return false; }
-  P.ammo -= w.per;
+  if (P.ammo[weapon] < w.per) { sfx('empty'); fireCooldown = 0.4; say('OUT OF AMMO'); return false; }
+  P.ammo[weapon] -= w.per;
   fireCooldown = w.cooldown;
   stats.shots++;
   sfx(w.sfx);
@@ -1034,6 +1081,11 @@ function tryFire() {
       stats.hits++;
       var lo = w.dmg[0], hi = w.dmg[1];
       hurtEnemy(hit.enemy, lo + Math.floor(Math.random() * (hi - lo + 1)));
+    } else if (hit.kind === 'prop') {
+      hitEnemy = true;
+      stats.hits++;
+      var lo2 = w.dmg[0], hi2 = w.dmg[1];
+      hurtProp(hit.prop, lo2 + Math.floor(Math.random() * (hi2 - lo2 + 1)));
     }
   }
   if (hitEnemy) flashHit();
@@ -1071,7 +1123,7 @@ function onPlayerDeath() {
 
 function revivePlayer() {
   playerDead = false;
-  P.hp = 100;
+  P.hp = P.hpMax;
   P.armor = 0;
   document.getElementById('overlay').classList.add('hidden');
   loadLevel(levelIndex);
@@ -1085,6 +1137,343 @@ function flashDamage() {
 }
 
 function flashHit() { /* crosshair kick -- wired in M6 with the weapon canvas */ }
+
+/* =====================================================================
+   [13] ITEMS -- pickups, doors, exit, barrels.
+
+   Pickups reuse the enemy char-map pipeline, so a new one is data: an
+   ITEM_ART entry, an SPRITE_PAL entry and an ITEM_DEFS row. Doors and the
+   exit beam are real geometry, not billboards.
+
+   CENTRELINE RULE (see [03b]): in a mirrored half-row, half position 7 lands
+   on BOTH centre columns. A row ending in a fill char there is solid; ending
+   it in '.' opens a 2px gap that the outline pass paints black.
+   ===================================================================== */
+
+var ITEM_ART = {
+  // white first-aid box with a red cross
+  medkit: [
+    '.wwwwwwr', '.wwwwwwr', '.wwwwwwr', 'rrrrrrrr',
+    'rrrrrrrr', '.wwwwwwr', '.wwwwwwr', '.wwwwwwr'
+  ],
+  // same box, gold-trimmed: reads as "the big one" without new shapes
+  medkitBig: [
+    'yyyyyyyy', 'ywwwwwww', '.wwwwwwr', 'rrrrrrrr',
+    'rrrrrrrr', '.wwwwwwr', 'ywwwwwww', 'yyyyyyyy'
+  ],
+  // ammunition box: dark case, bright belt across the middle
+  shells: [
+    '........', '.ddddddd', '.dddyyyy', '.dddyyyy',
+    '.ddddddd', '.mmmmmmm', '.mmmmmmm', '........'
+  ],
+  cells: [
+    '........', '.ddddddd', '.dddcccc', '.dddcccc',
+    '.ddddddd', '.mmmmmmm', '.mmmmmmm', '........'
+  ],
+  // armour vest: light shoulder straps over a dark chest, dark hem
+  armor: [
+    '....llll', '..llllll', '.llldddd', '.llldddd',
+    '.llldddd', '.lllllll', '..dddddd', '........'
+  ],
+  armorBig: [
+    '....yyyy', '..yyyyyy', '.yyydddd', '.yyydddd',
+    '.yyydddd', '.yyyyyyy', '..dddddd', '........'
+  ],
+  // Weapons read by silhouette height and hue, not by outline: mirroring makes
+  // every sprite bilaterally symmetric, so a side-on gun is not available.
+  // Half position 7 must be the BRIGHT colour on body rows -- a dark half[7]
+  // draws a 2px seam down the middle and splits the sprite into two blocks.
+  shotgun: [
+    '........', '........', '..dddddd', '.dllllll',
+    '.dllllll', '..dddddd', '........', '........'
+  ],
+  chaingun: [
+    '........', '.ddddddd', '.dllllll', '.dmmmmmm',
+    '.dmmmmmm', '.dllllll', '.ddddddd', '........'
+  ],
+  // energy cell: bright coil with two dark slots, so it never reads as a blob
+  plasma: [
+    '........', '....cccc', '..cccccc', '..ccddcc',
+    '..ccddcc', '..cccccc', '....cccc', '........'
+  ],
+  keycard: [
+    '........', '..mmmmmm', '.mmlllll', '.mmlllll',
+    '.mmlllll', '..mmmmmm', '........', '........'
+  ],
+  // cylinder: dark rims top and bottom, body wider between them
+  barrel: [
+    '...ddddd', '..dmmmmm', '..dyyyyy', '..dyyyyy',
+    '..dmmmmm', '..dmmmmm', '..dmmmmm', '...ddddd'
+  ]
+};
+
+var SPRITE_PAL_ITEM = {
+  d: '#241a1e', m: '#8c7a6a', l: '#c8bba8', y: '#ffd24a',
+  w: '#efe4d2', r: '#d0342c', c: '#58c8ff'
+};
+
+var ITEM_DEFS = {
+  'item:health':     { sprite: 'medkit',    h: 0.40, msg: '+10 HEALTH',  sfx: 'pickup',
+                        apply: function () { P.hp = Math.min(P.hpMax, P.hp + 10); } },
+  'item:healthbig':  { sprite: 'medkitBig', h: 0.62, msg: '+50 HEALTH',  sfx: 'pickup',
+                        apply: function () { P.hp = Math.min(P.hpMax, P.hp + 50); } },
+  'item:shells':     { sprite: 'shells',    h: 0.34, msg: '+8 SHELLS',   sfx: 'pickup',
+                        apply: function () { P.ammo.shotgun += 8; } },
+  'item:cells':      { sprite: 'cells',     h: 0.34, msg: '+20 CELLS',   sfx: 'pickup',
+                        apply: function () { P.ammo.plasma += 20; } },
+  'item:armor':      { sprite: 'armor',     h: 0.44, msg: '+25 ARMOR',   sfx: 'pickup',
+                        apply: function () { P.armor = Math.min(P.armorMax, P.armor + 25); } },
+  'item:armorbig':   { sprite: 'armorBig',  h: 0.66, msg: '+100 ARMOR', sfx: 'pickup',
+                        apply: function () { P.armor = P.armorMax; } },
+
+  'weapon:shotgun':  { sprite: 'shotgun',  h: 0.34, msg: 'YOU GOT A SHOTGUN', sfx: 'weaponUp', once: true,
+                        apply: function () { P.ammo.shotgun += 12; setWeapon('shotgun'); } },
+  'weapon:chaingun': { sprite: 'chaingun', h: 0.30, msg: 'YOU GOT A CHAINGUN', sfx: 'weaponUp', once: true,
+                        apply: function () { P.ammo.chaingun += 40; setWeapon('chaingun'); } },
+  'weapon:plasma':   { sprite: 'plasma',   h: 0.38, msg: 'YOU GOT THE PLASMA GUN', sfx: 'weaponUp', once: true,
+                        apply: function () { P.ammo.plasma += 40; setWeapon('plasma'); } },
+
+  'key:red':         { sprite: 'keycard',  h: 0.28, msg: 'RED KEYCARD',  sfx: 'pickup', once: true,
+                        apply: function () { P.keys.red = true; } },
+  'key:blue':        { sprite: 'keycard',  h: 0.28, msg: 'BLUE KEYCARD', sfx: 'pickup', once: true,
+                        apply: function () { P.keys.blue = true; } },
+
+  'barrel':          { sprite: 'barrel',   h: 0.52, msg: '', sfx: null, prop: true, hp: 20 }
+};
+
+/* Ammo is per-weapon, so a shells box means nothing until you hold the
+   shotgun -- which is the point: weapon pickups become meaningful. */
+var WEAPON_ORDER = ['pistol', 'shotgun', 'chaingun', 'plasma'];
+
+function setWeapon(name) {
+  if (!WEAPONS[name]) return;
+  if (WEAPON_ORDER.indexOf(name) > WEAPON_ORDER.indexOf(weapon)) {
+    weapon = name;
+    fireCooldown = 0;
+    hudDirty = true;
+  }
+}
+
+var items = [];        // live pickups
+var props = [];        // barrels (shootable, explode)
+var exitBeam = null;
+var levelDone = false;
+
+function makeItem(kind, wx, wz) {
+  var def = ITEM_DEFS[kind];
+  if (!def) return null;
+  var frame = 0;
+  var mesh;
+  if (def.prop) {
+    mesh = makePropMesh(def);
+  } else {
+    var pal = Object.create(SPRITE_PAL_ITEM);
+    var art = ITEM_ART[def.sprite];
+    if (!art) throw new Error('ITEM_DEFS["' + kind + '"] names sprite "' + def.sprite + '" which has no ITEM_ART entry');
+    var tex = getSpriteTex('_item_' + def.sprite, 0, art, pal);
+    var geo = new T.PlaneGeometry(def.h * 2, def.h);
+    var mat = new T.MeshBasicMaterial({
+      map: tex, alphaTest: 0.5, transparent: false, side: T.DoubleSide
+    });
+    mesh = new T.Mesh(geo, mat);
+    mesh.position.set(wx, def.h / 2 + 0.06, wz);
+    levelGroup.add(mesh);
+  }
+  var rec = { kind: kind, def: def, x: wx, y: wz, mesh: mesh,
+              taken: false, phase: Math.random() * Math.PI * 2,
+              hp: def.hp || 0, bob: 0 };
+  if (def.prop) { props.push(rec); } else { items.push(rec); }
+  return rec;
+}
+
+/* Barrels are a cylinder, not a flat card -- a billboard barrel seen edge-on
+   would vanish. Lambert so the level lights affect it like the walls do. */
+function makePropMesh(def) {
+  var geo = new T.CylinderGeometry(0.26, 0.26, def.h, 10);
+  var mat = new T.MeshLambertMaterial({ color: 0x4a6a3a });
+  var mesh = new T.Mesh(geo, mat);
+  mesh.position.set(0, def.h / 2, 0);
+  return mesh;
+}
+
+function spawnMapItems(level) {
+  items.length = 0;
+  props.length = 0;
+  for (var i = 0; i < level.items.length; i++) {
+    var it = level.items[i];
+    makeItem(it.kind, it.cx + 0.5, it.cy + 0.5);
+  }
+}
+
+function hasAnyKey() { return P.keys.red || P.keys.blue; }
+
+/* Pickups bob and spin-free face the player; barrels do not move. */
+function updateItems(dt, t) {
+  var px = P.x, py = P.y;
+
+  for (var i = items.length - 1; i >= 0; i--) {
+    var it = items[i];
+    it.bob = Math.sin(t * 2.2 + it.phase) * 0.05;
+    it.mesh.position.y = it.def.h / 2 + 0.10 + it.bob;
+    it.mesh.rotation.set(0, Math.atan2(px - it.x, py - it.y), 0);
+
+    var dx = px - it.x, dy = py - it.y;
+    if (dx * dx + dy * dy < 0.55 * 0.55) takeItem(it, i);
+  }
+
+  for (var p = props.length - 1; p >= 0; p--) {
+    var pr = props[p];
+    pr.mesh.rotation.set(0, Math.atan2(px - pr.x, py - pr.y), 0);
+  }
+
+  if (exitBeam) {
+    exitBeam.rotation.y = t * 1.4;
+    exitBeam.material.opacity = 0.28 + 0.14 * Math.sin(t * 3);
+  }
+}
+
+function takeItem(it, index) {
+  it.taken = true;
+  levelGroup.remove(it.mesh);
+  it.mesh.geometry.dispose();
+  it.mesh.material.dispose();
+  items.splice(index, 1);
+
+  it.def.apply();
+  hudDirty = true;
+  if (it.def.sfx) sfx(it.def.sfx);
+  if (it.def.msg) say(it.def.msg);
+}
+
+function hurtProp(pr, dmg) {
+  pr.hp -= dmg;
+  if (pr.hp > 0) { sfx('hitFlesh'); return true; }
+  explodeProp(pr);
+  return false;
+}
+
+/* Barrels are the classic area-damage prop: they hurt enemies AND the player,
+   which is what makes placing them a decision rather than free score. */
+function explodeProp(pr) {
+  var idx = props.indexOf(pr);
+  if (idx >= 0) props.splice(idx, 1);
+  levelGroup.remove(pr.mesh);
+  pr.mesh.geometry.dispose();
+  pr.mesh.material.dispose();
+
+  sfx('shotgun');
+  var R = 2.4;
+  for (var i = enemies.length - 1; i >= 0; i--) {
+    var e = enemies[i];
+    if (e.state === 'dead') continue;
+    if (Math.hypot(e.x - pr.x, e.y - pr.y) < R) hurtEnemy(e, 30 + Math.floor(Math.random() * 25));
+  }
+  if (Math.hypot(P.x - pr.x, P.y - pr.y) < R) hurtPlayer(18);
+}
+
+/* --- doors ------------------------------------------------------------- */
+
+/* A door cell is a full block that retracts into the floor. isSolid() already
+   treats it as solid until open >= 0.9, so the collision and the visual are
+   driven by the same number and cannot disagree. */
+function buildDoors(level) {
+  var tex = makeTex(64, function (g, s) { doorPattern(g, s); });
+  levelTextures.push(tex);
+  var mat = new T.MeshLambertMaterial({ map: tex });
+  var geo = new T.BoxGeometry(0.98, 1, 0.98);
+
+  for (var i = 0; i < level.doors.length; i++) {
+    var d = level.doors[i];
+    var mesh = new T.Mesh(geo, mat);
+    mesh.position.set(d.cx + 0.5, CFG.wallHeight / 2, d.cy + 0.5);
+    mesh.frustumCulled = false;
+    levelGroup.add(mesh);
+    d.mesh = mesh;
+    d.open = 0;
+    d.hold = 0;
+  }
+}
+
+function doorPattern(g, s) {
+  noiseFill(g, s, [92, 74, 46], 0.35, 1234);
+  // hazard chevrons: unmistakably "this thing moves"
+  g.lineWidth = 6;
+  g.strokeStyle = 'rgba(20,10,6,0.75)';
+  for (var i = -s; i < s * 2; i += 20) {
+    g.beginPath(); g.moveTo(i, 0); g.lineTo(i + s, s); g.stroke();
+  }
+  g.fillStyle = 'rgba(255,180,0,0.18)';
+  g.fillRect(0, 0, s, 6);
+  g.fillRect(0, s - 6, s, 6);
+}
+
+function updateDoors(dt) {
+  var L = currentLevel;
+  if (!L || !L.doors.length) return;
+  var RATE = 1 / 0.5;                 // fully open in half a second
+  for (var i = 0; i < L.doors.length; i++) {
+    var d = L.doors[i];
+    if (d.open >= 1) { d.hold -= dt; }
+    var near = Math.hypot(P.x - (d.cx + 0.5), P.y - (d.cy + 0.5)) < CFG.doorRange;
+    if (d.ch === 'L') near = near && hasAnyKey();
+
+    if (near) { d.hold = 2.5; d.open = Math.min(1, d.open + RATE * dt); }
+    else if (d.hold > 0) { d.hold -= dt; }
+    else { d.open = Math.max(0, d.open - RATE * dt); }
+
+    if (d.open > 0.02 && d.open < 0.98 && !d.wasMoving) { d.wasMoving = true; sfx('doorOpen'); }
+    if (d.open <= 0.02) d.wasMoving = false;
+
+    // retract downward: the bottom stays pinned to the floor as it sinks
+    var k = 1 - d.open;
+    d.mesh.scale.y = Math.max(0.001, k);
+    d.mesh.position.y = CFG.wallHeight * k / 2;
+    d.mesh.visible = d.open < 0.999;
+  }
+}
+
+/* --- exit ---------------------------------------------------------------- */
+
+function buildExit(level) {
+  var geo = new T.BoxGeometry(0.55, CFG.wallHeight, 0.55);
+  var mat = new T.MeshBasicMaterial({
+    color: 0xff3b1f, transparent: true, opacity: 0.34,
+    blending: T.AdditiveBlending, depthWrite: false
+  });
+  exitBeam = new T.Mesh(geo, mat);
+  exitBeam.position.set(level.exit.cx + 0.5, CFG.wallHeight / 2, level.exit.cy + 0.5);
+  levelGroup.add(exitBeam);
+}
+
+function checkExit() {
+  if (!currentLevel || levelDone || playerDead) return;
+  var ex = currentLevel.exit;
+  if (Math.abs(P.x - (ex.cx + 0.5)) < 0.45 && Math.abs(P.y - (ex.cy + 0.5)) < 0.45) {
+    completeLevel();
+  }
+}
+
+function completeLevel() {
+  levelDone = true;
+  firing = false;
+  sfx('exit');
+  var next = levelIndex + 1;
+  var last = next >= LEVELS.length;
+  var o = document.getElementById('overlay');
+  o.classList.remove('hidden');
+  o.innerHTML =
+    '<h1>' + (last ? 'CAMPAIGN COMPLETE' : 'LEVEL COMPLETE') + '</h1>' +
+    '<h2>' + (currentLevel ? currentLevel.name : '') + '</h2>' +
+    '<p>Kills ' + stats.kills + ' &nbsp;/&nbsp; Shots ' + stats.shots +
+    ' &nbsp;/&nbsp; Accuracy ' + (stats.shots ? Math.round(100 * stats.hits / stats.shots) : 0) + '%</p>' +
+    '<div class="row"><button class="go" id="btn-next">' +
+    (last ? 'PLAY AGAIN' : 'CONTINUE') + '</button></div>';
+  var b = document.getElementById('btn-next');
+  if (b) b.addEventListener('click', function () {
+    o.classList.add('hidden');
+    loadLevel(last ? 0 : next);
+  });
+}
 
 /* =====================================================================
    [11] RENDER
@@ -1279,10 +1668,12 @@ function spriteGrid(art, pal) {
    regenerated per level (which keeps it out of the per-level leak story). */
 var spriteTexCache = {};
 
-function getSpriteTex(kind, frame) {
+/* `art`/`pal` default to the SPRITE_ART/SPRITE_PAL tables; callers that build
+   art inline (items) pass their own. Cached by key either way. */
+function getSpriteTex(kind, frame, art, pal) {
   var key = kind + ':' + frame;
   if (spriteTexCache[key]) return spriteTexCache[key];
-  var grid = spriteGrid(SPRITE_ART[kind][frame], SPRITE_PAL[kind]);
+  var grid = spriteGrid(art || SPRITE_ART[kind][frame], pal || SPRITE_PAL[kind]);
   var h = grid.length, w = grid[0].length;
   var c = document.createElement('canvas');
   c.width = w; c.height = h;
@@ -1347,12 +1738,121 @@ function audioResume() {
   if (actx.state === 'suspended') { actx.resume().catch(function () {}); }
 }
 
-function sfx(name) {
+function sfx(name, pan) {
   if (muted || !actx || actx.state !== 'running') return;
-  try { SFX_RECIPES[name] && SFX_RECIPES[name](); } catch (e) { /* never let audio break a frame */ }
+  try { SFX_RECIPES[name] && SFX_RECIPES[name](pan || 0); } catch (e) { /* never let audio break a frame */ }
 }
 
-var SFX_RECIPES = {};   // filled in M3
+/* --- synthesis primitives ------------------------------------------------
+   Everything below is built from these two. A recipe is 2-6 lines, so an
+   enemy kind or weapon can be added as data rather than as DSP code. */
+
+function now() { return actx.currentTime; }
+
+/* One filtered noise burst. The workhorse for impacts, explosions and
+   mechanical clacks -- the character comes almost entirely from the filter. */
+function noiseBurst(o) {
+  o = o || {};
+  var t = now(), dur = o.dur || 0.12;
+  var src = actx.createBufferSource();
+  src.buffer = noiseBuffer;
+  src.loop = true;
+  // random start offset so repeated shots are not bit-identical
+  var off = Math.max(0, Math.random() * (noiseBuffer.duration - dur - 0.01));
+
+  var filt = actx.createBiquadFilter();
+  filt.type = o.type || 'bandpass';
+  filt.frequency.value = o.freq || 1200;
+  filt.Q.value = o.q == null ? 1 : o.q;
+  if (o.freqEnd) {
+    filt.frequency.setValueAtTime(o.freq, t);
+    filt.frequency.exponentialRampToValueAtTime(Math.max(40, o.freqEnd), t + dur);
+  }
+
+  var g = actx.createGain();
+  var peak = o.gain == null ? 0.5 : o.gain;
+  // exponential ramps cannot reach 0, so go to a small floor then hard-set
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(peak, t + (o.attack || 0.004));
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+  src.connect(filt); filt.connect(g);
+  outOf(g, o.pan || 0);
+  src.start(t, off); src.stop(t + dur + 0.02);
+}
+
+/* One oscillator voice with an optional pitch slide and an exponential decay. */
+function tone(o) {
+  o = o || {};
+  var t = now(), dur = o.dur || 0.15;
+  var osc = actx.createOscillator();
+  osc.type = o.type || 'square';
+  osc.frequency.setValueAtTime(o.freq || 220, t);
+  if (o.freqEnd) {
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, o.freqEnd), t + dur);
+  }
+
+  var g = actx.createGain();
+  var peak = o.gain == null ? 0.3 : o.gain;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(peak, t + (o.attack || 0.006));
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+  osc.connect(g);
+  if (o.lp) {
+    var f = actx.createBiquadFilter();
+    f.type = 'lowpass'; f.frequency.value = o.lp;
+    g.connect(f); outOf(f, o.pan || 0);
+  } else {
+    outOf(g, o.pan || 0);
+  }
+  osc.start(t); osc.stop(t + dur + 0.02);
+}
+
+/* Stereo placement from a -1..1 pan value. HRTF panning would cost more than
+   it gives at this scale; a plain StereoPanner is enough and is cheap. */
+function outOf(node, pan) {
+  if (pan && actx.createStereoPanner) {
+    var p = actx.createStereoPanner();
+    p.pan.value = clamp(pan, -1, 1);
+    node.connect(p); p.connect(masterGain);
+  } else {
+    node.connect(masterGain);
+  }
+}
+
+var SFX_RECIPES = {
+  // --- player weapons ---
+  pistol:   function (pan) { noiseBurst({ freq: 1800, freqEnd: 400, q: 0.8, dur: 0.09, gain: 0.45, pan: pan });
+                              tone({ type: 'square', freq: 320, freqEnd: 90, dur: 0.07, gain: 0.22, pan: pan }); },
+  shotgun:  function (pan) { noiseBurst({ type: 'lowpass', freq: 2600, freqEnd: 180, q: 0.6, dur: 0.28, gain: 0.6, pan: pan });
+                              tone({ type: 'sawtooth', freq: 140, freqEnd: 45, dur: 0.22, gain: 0.3, pan: pan }); },
+  chaingun: function (pan) { var d = 0.92 + Math.random() * 0.16;   // pitch jitter kills repetition fatigue
+                              noiseBurst({ freq: 2200 * d, freqEnd: 700 * d, q: 1.2, dur: 0.06, gain: 0.34, pan: pan });
+                              tone({ type: 'square', freq: 420 * d, freqEnd: 140, dur: 0.05, gain: 0.16, pan: pan }); },
+  plasma:   function (pan) { tone({ type: 'sawtooth', freq: 900, freqEnd: 260, dur: 0.1, gain: 0.24, pan: pan });
+                              noiseBurst({ type: 'highpass', freq: 3000, dur: 0.06, gain: 0.16, pan: pan }); },
+  empty:    function ()    { tone({ type: 'square', freq: 1400, freqEnd: 900, dur: 0.04, gain: 0.12 }); },
+
+  // --- damage ---
+  pain:     function ()    { tone({ type: 'sawtooth', freq: 190, freqEnd: 70, dur: 0.22, gain: 0.34, lp: 900 });
+                              noiseBurst({ type: 'lowpass', freq: 700, dur: 0.16, gain: 0.2 }); },
+  die:      function ()    { tone({ type: 'sawtooth', freq: 240, freqEnd: 40, dur: 0.9, gain: 0.4, lp: 700 });
+                              noiseBurst({ type: 'lowpass', freq: 900, freqEnd: 120, dur: 0.8, gain: 0.3 }); },
+  hitFlesh: function (pan) { noiseBurst({ type: 'lowpass', freq: 1100, freqEnd: 300, dur: 0.08, gain: 0.3, pan: pan }); },
+  killPop:  function (pan) { noiseBurst({ type: 'lowpass', freq: 1600, freqEnd: 90, dur: 0.3, gain: 0.4, pan: pan });
+                              tone({ type: 'sawtooth', freq: 300, freqEnd: 50, dur: 0.26, gain: 0.24, pan: pan }); },
+
+  // --- world ---
+  doorOpen: function (pan) { tone({ type: 'sawtooth', freq: 90, freqEnd: 260, dur: 0.5, gain: 0.22, lp: 1400, pan: pan });
+                              noiseBurst({ type: 'bandpass', freq: 500, freqEnd: 1800, q: 2, dur: 0.5, gain: 0.14, pan: pan }); },
+  pickup:   function ()    { tone({ type: 'square', freq: 660, freqEnd: 1320, dur: 0.1, gain: 0.2 });
+                              tone({ type: 'square', freq: 990, freqEnd: 1980, dur: 0.09, gain: 0.12 }); },
+  weaponUp: function ()    { tone({ type: 'sawtooth', freq: 330, freqEnd: 990, dur: 0.24, gain: 0.26, lp: 2400 }); },
+  exit:     function ()    { tone({ type: 'square', freq: 440, dur: 0.14, gain: 0.22 });
+                              tone({ type: 'square', freq: 660, dur: 0.14, gain: 0.22 });
+                              tone({ type: 'square', freq: 880, dur: 0.3, gain: 0.22 }); }
+};
 
 /* =====================================================================
    [12] HUD
@@ -1376,8 +1876,9 @@ function flushHUD() {
   if (!hudDirty) return;
   hudDirty = false;
   hud.health.textContent = String(Math.max(0, Math.round(P.hp)));
-  hud.ammo.textContent = String(P.ammo);
+  hud.ammo.textContent = String(P.ammo[weapon] || 0);
   hud.armor.textContent = String(P.armor);
+  hud.keys.textContent = (P.keys.red ? 'R' : '') + (P.keys.blue ? 'B' : '') || '--';
 }
 
 /* =====================================================================
@@ -1385,13 +1886,17 @@ function flushHUD() {
    ===================================================================== */
 
 var STEP = 1 / 60;
-var acc = 0, last = 0;
+var acc = 0, last = 0, clock = 0;
 var frames = 0, firstFrameDone = false;
 var fpsSamples = [], fps = 0;
 
 function update(dt) {
+  clock += dt;
   if (!playerDead) updatePlayer(dt);
   updateEnemies(dt);
+  updateItems(dt, clock);
+  updateDoors(dt);
+  if (!playerDead) checkExit();
   if (fireCooldown > 0) fireCooldown -= dt;
   if (!playerDead && (firing || keys['Space'] || keys['ControlLeft'])) tryFire();
 }
@@ -1436,16 +1941,22 @@ function loadLevel(index) {
   levelIndex = index;
   var level = parseMap(LEVELS[index]);
   buildLevel(level);
+  buildDoors(level);
+  buildExit(level);
   spawnMapEnemies(level);
+  spawnMapItems(level);
   P.x = level.start.x;
   P.y = level.start.y;
   P.vx = P.vy = 0;
   playerDead = false;
+  levelDone = false;
   firing = false;
   fireCooldown = 0;
+  exitBeam = null;
   scene.fog.color.setHex(level.fog);
   renderer.setClearColor(level.fog, 1);
   say(level.name);
+  hudDirty = true;
   return level;
 }
 
@@ -1473,7 +1984,8 @@ window.__game = {
   get errors() { return bootErrors.slice(); },
   get player() {
     return { x: P.x, y: P.y, yaw: P.yaw, pitch: P.pitch,
-             hp: P.hp, ammo: P.ammo, armor: P.armor };
+             hp: P.hp, ammo: P.ammo, armor: P.armor,
+             weapon: weapon, keys: { red: P.keys.red, blue: P.keys.blue } };
   },
   get level() {
     return currentLevel
@@ -1493,11 +2005,24 @@ window.__game = {
              dmgDealt: stats.dmgDealt, dmgTaken: stats.dmgTaken };
   },
   get enemies() { return liveEnemies().length; },
+  get items() { return items.length; },
+  get props() { return props.length; },
+  get doors() {
+    return currentLevel ? currentLevel.doors.map(function (d) {
+      return { x: d.cx, y: d.cy, ch: d.ch, open: d.open };
+    }) : [];
+  },
   isSolidAt: function (x, y) { return isSolid(Math.floor(x), Math.floor(y)); },
   losClear: function (x0, y0, x1, y1) { return losClear(x0, y0, x1, y1); },
   debug: {
     teleport: function (x, y) { P.x = x; P.y = y; P.vx = P.vy = 0; },
     setLevel: function (i) { return loadLevel(i); },
+    completeLevel: function () { completeLevel(); },
+    giveItem: function (kind, wx, wz) {
+      if (!ITEM_DEFS[kind]) return false;
+      return !!makeItem(kind, wx == null ? P.x : wx, wz == null ? P.y : wz);
+    },
+    exitCell: function () { return currentLevel ? { x: currentLevel.exit.cx, y: currentLevel.exit.cy } : null; },
     clearKeys: function () { keys = Object.create(null); },
     fire: function () { fireCooldown = 0; return tryFire(); },
     // yaw-only aim: forward is (-sin yaw, -cos yaw), so invert to solve
@@ -1506,10 +2031,48 @@ window.__game = {
       P.pitch = 0;
     },
     spawnEnemy: function (kind, x, y) { return !!makeEnemy(kind, x, y); },
+    // let tests find things instead of guessing map coordinates
+    itemPositions: function () {
+      return items.map(function (it) { return { kind: it.kind, x: it.x, y: it.y }; });
+    },
+    propPositions: function () {
+      return props.map(function (p) { return { kind: p.kind, x: p.x, y: p.y, hp: p.hp }; });
+    },
     hurtPlayer: function (n) { hurtPlayer(n); },
     revive: function () { revivePlayer(); },
     enemyPositions: function () {
       return liveEnemies().map(function (e) { return { kind: e.kind, x: e.x, y: e.y, hp: e.hp }; });
+    },
+    // Contact sheet of every authored sprite, drawn through the real
+    // getSpriteTex pipeline at an integer scale. Level geometry, camera and
+    // lighting all get in the way of judging 16px art; this does not.
+    spriteSheet: function (scale) {
+      scale = scale || 6;
+      var cells = [], name, i;
+      for (name in ITEM_ART) cells.push([name, ITEM_ART[name], SPRITE_PAL_ITEM]);
+      for (name in SPRITE_ART) {
+        for (i = 0; i < SPRITE_ART[name].length; i++) {
+          cells.push([name + ' [' + i + ']', SPRITE_ART[name][i], SPRITE_PAL[name]]);
+        }
+      }
+      var LABEL = 14, W = 16 * scale, H = 8;
+      for (i = 0; i < cells.length; i++) H += cells[i][1].length * scale + LABEL + 6;
+      var c = document.createElement('canvas');
+      c.width = W + 16; c.height = H;
+      var g2 = c.getContext('2d');
+      g2.fillStyle = '#14121a'; g2.fillRect(0, 0, c.width, c.height);
+      g2.imageSmoothingEnabled = false;
+      g2.font = '11px monospace'; g2.textBaseline = 'top';
+      var y = 4;
+      for (i = 0; i < cells.length; i++) {
+        var tex = getSpriteTex('_sheet_' + cells[i][0], 0, cells[i][1], cells[i][2]);
+        g2.fillStyle = '#8c7a6a';
+        g2.fillText(cells[i][0], 4, y);
+        y += LABEL;
+        g2.drawImage(tex.image, 8, y, W, cells[i][1].length * scale);
+        y += cells[i][1].length * scale + 6;
+      }
+      return c.toDataURL('image/png');
     },
     grabPixels: function () {
       // render() + readPixels in the SAME synchronous task, so the drawing
