@@ -347,6 +347,59 @@ def c_campaign(page) -> None:
     check("every void cell blocks the player", voids["cells"] == voids["blocked"], str(voids))
 
 
+def c_dispose(page) -> None:
+    """Walking the whole campaign must not creep.
+
+    Every level generates its own canvas textures and geometry, so a level that
+    forgets to dispose leaves GPU memory behind. Run each map twice and compare:
+    a steady state means disposeLevel() is doing its job, a rising count means
+    the campaign gets slower the further you get -- which is exactly the bug a
+    player would notice on map 5 and never trace back to a load.
+    """
+    trace = page.evaluate("""async () => {
+        const g = window.__game;
+        const restore = g.level.index;
+        const n = g.debug.validateMaps().length;
+        const samples = [];
+        const settle = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        for (let pass = 0; pass < 3; pass++) {
+            for (let i = 0; i < n; i++) {
+                g.debug.setLevel(i);
+                await settle();
+                samples.push({pass, i, tex: g.info.textures, geo: g.info.geometries});
+            }
+        }
+        g.debug.setLevel(restore);
+        return samples;
+    }""")
+    # Compare the two *settled* passes, not the first: the opening pass is cache
+    # warm-up, where sprite art is being created and uploaded for the first time
+    # and the counts are legitimately lower. What matters is that the campaign
+    # reaches a steady state and stays there -- a leak is a count that rises on
+    # every pass, which is precisely what this would miss by comparing pass 0.
+    def of(pass_no, field):
+        return [s[field] for s in trace if s["pass"] == pass_no]
+    second, third = of(1, "tex"), of(2, "tex")
+    second_g, third_g = of(1, "geo"), of(2, "geo")
+    drift_tex = [b - a for a, b in zip(second, third)]
+    drift_geo = [b - a for a, b in zip(second_g, third_g)]
+    check("GPU memory holds steady across repeated passes of the campaign",
+          max(drift_tex) <= 1 and max(drift_geo) <= 1,
+          f"tex drift {drift_tex}, geo drift {drift_geo}")
+
+
+def c_perf(page) -> None:
+    """The frame rate under software rasterisation, over a few seconds of play."""
+    page.evaluate("window.__game.debug.setLevel(0)")
+    page.wait_for_timeout(500)
+    before = page.evaluate("window.__game.info.frames")
+    page.wait_for_timeout(3000)
+    after = page.evaluate("window.__game.info.frames")
+    fps_actual = (after - before) / 3.0
+    check(f"holds a playable frame rate ({fps_actual:.0f} fps)", fps_actual > 20,
+          f"{fps_actual:.1f} fps over 3s")
+
+
 def c_content(page) -> None:
     """M3: doors open, pickups apply, reaching the exit completes the level."""
     page.evaluate("window.__game.debug.clearKeys()")
@@ -616,8 +669,10 @@ def main() -> int:
             c_collision(page)
             c_combat(page)
             c_campaign(page)
+            c_dispose(page)
             c_content(page)
             c_ai(page)
+            c_perf(page)
             page.wait_for_timeout(300)
             page.screenshot(path=str(SHOTS / "m1-graybox.png"))
         finally:
