@@ -347,7 +347,13 @@ var CFG = {
   fogNear: 8,
   fogFar: 34,
   bobAmp: 0.0,         // DOOM bobs only the weapon; view bob off by default
-  doorRange: 1.7        // how close before a door notices you
+  doorRange: 1.7,       // how close before a door notices you
+
+  // terrain. Mud is a slowdown; lava is a burn you have to cross quickly.
+  // Both are read from the ground grid, so a map author sets them per cell.
+  mudScale: 0.55,       // fraction of walk speed while standing in mud
+  lavaDps: 14,          // hit points per second of contact
+  lavaStep: 0.4          // seconds between lava damage ticks
 };
 
 /* =====================================================================
@@ -361,6 +367,35 @@ var WALL_DEFS = {
   '*': { tex: 'flesh', rgb: [138, 44, 62] },
   '=': { tex: 'grate', rgb: [78, 112, 112] }
 };
+
+/* Per-theme surface palette. Every level carries a `theme` string; this is what
+   makes it more than decoration -- it picks the floor and ceiling base colour
+   and the tint of the light cells. The wall textures stay global, because a map
+   chooses its walls by which chars it uses ('#' tech, '%' brick, '*' flesh,
+   '=' grate) and that choice is already the theme's real expression.
+
+   Add a theme here and a level can name it; an unlisted theme falls back to
+   DULL, which is why a typo in a theme string degrades rather than breaks. */
+var THEMES = {
+  dull:  { floor: [72, 70, 78],  ceil: [40, 38, 46], glow: [1.9, 1.7, 1.2] },
+  tech:  { floor: [62, 70, 80],  ceil: [30, 34, 44], glow: [1.2, 1.7, 2.0] },
+  fire:  { floor: [80, 52, 44],  ceil: [44, 26, 22], glow: [2.0, 1.1, 0.5] },
+  steel: { floor: [58, 64, 70],  ceil: [28, 32, 38], glow: [1.1, 1.5, 1.9] },
+  flesh: { floor: [78, 46, 52],  ceil: [46, 24, 30], glow: [2.0, 0.9, 1.1] },
+  hell:  { floor: [74, 40, 44],  ceil: [40, 18, 24], glow: [2.1, 0.7, 0.7] }
+};
+
+function themeOf(name) { return THEMES[name] || THEMES.dull; }
+
+/* A void cell ('_') is a chasm: impassable, with no floor and no ceiling.
+
+   It is given a solid id that no WALL_DEFS entry owns. buildLevel builds one
+   instanced mesh per key of WALL_DEFS, so this id blocks collision everywhere
+   isSolid() is consulted -- the flow field, LOS DDA, projectiles, player
+   movement -- while emitting no geometry at all. That is the whole trick: the
+   wall is invisible because it is absent, and the pit reads as the fog colour.
+   Do not give it a texture without also adding a WALL_DEFS entry. */
+var VOID_SOLID = 250;
 
 var LEVELS = [
   {
@@ -389,7 +424,116 @@ var LEVELS = [
       '#...x....#...z.....#...D....z..........#',
       '########################################'
     ]
-  }
+  },
+  {
+    name: 'FOUNDRY',
+    theme: 'fire',
+    fog: 0x140404,
+    rows: [
+      '########################################',
+      '#p.....................................#',
+      '#..l...%%%%....%%%%....%%%%....l.......#',
+      '#......................................#',
+      '#...b......h..........b............b...#',
+      '#......................................#',
+      '####.######.######.##.######.######.####',
+      '#......................................#',
+      '#..z.......d.........z.........d.......#',
+      '#~~~.~~~~~~.~~~~~~.~~.~~~~~~.~~~~~~.~~~#',
+      '#~~~.~~~~~~.~~~~~~.~~.~~~~~~.~~~~~~.~~~#',
+      '#......................................#',
+      '####.######.######.##.######.######.####',
+      '#......................................#',
+      '#...b......A..........2...........b....#',
+      '#..l...%%%%....%%%%....%%%%....l.......#',
+      '#......................................#',
+      '#....x.................................#',
+      '#......................................#',
+      '########################################',
+    ]
+  },
+  {
+    name: 'VAULT',
+    theme: 'steel',
+    fog: 0x05080c,
+    rows: [
+      '########################################',
+      '#p.....................................#',
+      '#..l..====.....====..====.....====..l..#',
+      '#......=.......=........=.......=......#',
+      '#...D..=...h..=..........=..h...=..D...#',
+      '#......=.......=........=.......=......#',
+      '####.###.......###....###.......###.####',
+      '#......................................#',
+      '#..k..=...a...=..........=...a...=..k..#',
+      '#......=.......=........=.......=......#',
+      '#......=...A...=........=...A...=......#',
+      '#......................................#',
+      '####L##############################L####',
+      '#......=.......=........=.......=......#',
+      '#...D..=...r..=..........=..r...=..D...#',
+      '#......=.......=........=.......=......#',
+      '#..l..====.....====..====.....====..l..#',
+      '#......................................#',
+      '#.....................................x#',
+      '########################################',
+    ]
+  },
+  {
+    name: 'HIVE',
+    theme: 'flesh',
+    fog: 0x100406,
+    rows: [
+      '########################################',
+      '#p.....................................#',
+      '#..d..*.....*.....*.....*....d.........#',
+      '#,,,,,*,,,,,*,,,,,*,,,,,*,,,,,,,,,,,,,,#',
+      '#..__.*.___.*..__.*.___.*__............#',
+      '#,,,,,*,,,,,*,,,,,*,,,,,*,,,,,,,,,,,,,,#',
+      '#..d..*.....*.....*.....*....d.........#',
+      '#####.#####.########.#######.#####.#####',
+      '#......................................#',
+      '#..d..,,,,,,,,,,........,,,,,,,,,,..d..#',
+      '#.....,,,,,,,,,,...____...,,,,,,,,,,...#',
+      '#..d..,,,,,,,,,,........,,,,,,,,,,..d..#',
+      '#####.#####.########.#######.#####.#####',
+      '#......................................#',
+      '#..__.*.___.*..__.*.___.*__............#',
+      '#..d..*.....*.....*.....*....,.........#',
+      '#,,,,,*,,,,,*,,,,,*,,,,,*,,,,,,,,,,,,,,#',
+      '#....x.................................#',
+      '#......................................#',
+      '########################################',
+    ]
+  },
+  {
+    name: 'ENTER',
+    theme: 'hell',
+    fog: 0x140204,
+    rows: [
+      '########################################',
+      '#p........#........#...................#',
+      '#..l..%...#...=....#..*........l.......#',
+      '#.....%...#...=....#..*................#',
+      '#.....%D..#D..=....#..*D...............#',
+      '#.....%...#...=....#..*................#',
+      '#.........#........#...................#',
+      '#####.####.........#...................#',
+      '#....~....~~~~~~~~~~~~........c........#',
+      '#....~....~~~~~~~~~~~~~~~~~~~~~~~~~~~~.#',
+      '#....~....~~~~~~~~~~~~........c........#',
+      '#.........#........#...................#',
+      '#####.####.........#...................#',
+      '#..h..#...#...a....#..R................#',
+      '#.....#...#........#...................#',
+      '#..l..#...D...=....#..*........l.......#',
+      '#.....#...#...=....#..*................#',
+      '#..x..#...#........#...................#',
+      '#.....#...#........#...................#',
+      '########################################',
+    ]
+  },
+
 ];
 
 /* =====================================================================
@@ -446,9 +590,13 @@ function parseMap(def) {
       } else if (ch === '~') {
         ground[i] = 3;
       } else if (ch === '_') {
-        ground[i] = 0;                    // void: no floor, no ceiling
+        solid[i] = VOID_SOLID;             // impassable...
+        ground[i] = 0;                     // ...and no floor, no ceiling
       } else if (ch === 'D' || ch === 'S' || ch === 'L') {
-        // doors are NOT solid until opened; ground is walkable
+        // Doors are solid until opened, but the cell still needs a floor and a
+        // ceiling: once the door panel has retracted there is nothing else in
+        // the cell to draw, and a doorway with no floor is a hole in the world.
+        ground[i] = 1;
         doors.push({ cx: x, cy: y, ch: ch, open: 0, t: 0 });
       } else if (ch === 'p') {
         if (start) throw new Error('duplicate player start');
@@ -501,6 +649,38 @@ function parseMap(def) {
   };
 }
 
+/* Can the player actually walk from the start to the exit?
+
+   Doors count as passable: they open on approach, so a route through one is a
+   real route. This is the check parseMap structurally cannot make -- every row
+   can be the right length and every char legal, and the map still be unwinnable
+   because a wall seals the exit off from the start. */
+function mapReachesExit(L) {
+  var w = L.w, h = L.h;
+  var open = function (x, y) {
+    if (x < 0 || y < 0 || x >= w || y >= h) return false;
+    return !L.solid[y * w + x];
+  };
+  var seen = new Uint8Array(w * h);
+  // start is in world coordinates ({x: 1.5}), unlike exit which is a cell
+  var q = [Math.floor(L.start.y) * w + Math.floor(L.start.x)];
+  seen[q[0]] = 1;
+  for (var head = 0; head < q.length; head++) {
+    var cur = q[head];
+    var cx = cur % w, cy = (cur - cx) / w;
+    var nb = [[cx + 1, cy], [cx - 1, cy], [cx, cy + 1], [cx, cy - 1]];
+    for (var k = 0; k < 4; k++) {
+      var nx = nb[k][0], ny = nb[k][1];
+      if (!open(nx, ny)) continue;
+      var ni = ny * w + nx;
+      if (seen[ni]) continue;
+      seen[ni] = 1;
+      q.push(ni);
+    }
+  }
+  return !!seen[L.exit.cy * w + L.exit.cx];
+}
+
 /* =====================================================================
    [07] GEOM -- grid to InstancedMesh
    ===================================================================== */
@@ -521,12 +701,6 @@ function isSolid(cx, cy) {
   return false;
 }
 
-function isGroundSolid(cx, cy) {
-  if (!currentLevel) return false;
-  var L = currentLevel;
-  if (cx < 0 || cy < 0 || cx >= L.w || cy >= L.h) return true;
-  return L.ground[cy * L.w + cx] === 0;
-}
 
 /* one InstancedMesh per wall texture variant -> a handful of draw calls */
 function buildLevel(level) {
@@ -578,10 +752,11 @@ function buildLevel(level) {
   });
 
   // floor + ceiling: one instanced plane each, void cells emit nothing
+  var pal = themeOf(level.theme);
   var floorGeo = new T.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
-  var floorTex = makeTex(64, function (g, s) { noiseFill(g, s, [72, 70, 78], 0.7, 4242); });
+  var floorTex = makeTex(64, function (g, s) { noiseFill(g, s, pal.floor, 0.7, 4242); });
   levelTextures.push(floorTex);
-  var ceilTex = makeTex(64, function (g, s) { noiseFill(g, s, [40, 38, 46], 0.6, 777); });
+  var ceilTex = makeTex(64, function (g, s) { noiseFill(g, s, pal.ceil, 0.6, 777); });
   levelTextures.push(ceilTex);
 
   var floorMat = new T.MeshLambertMaterial({ map: floorTex });
@@ -596,19 +771,29 @@ function buildLevel(level) {
   var ceilIM = new T.InstancedMesh(floorGeo, ceilMat, ceilCount);
   floorIM.frustumCulled = false;
   ceilIM.frustumCulled = false;
+  // 'l' cells are lit from above. They get no dynamic light -- four point
+  // lights across a SwiftShader fragment shader is a frame-rate decision nobody
+  // asked for -- so the glow is baked into the floor and ceiling instance
+  // colour, the way Doom lit a room with a bright flat rather than a lamp.
+  var litCells = new Uint8Array(level.w * level.h);
+  for (var li = 0; li < level.lights.length; li++) {
+    litCells[level.lights[li].cy * level.w + level.lights[li].cx] = 1;
+  }
+
   var fi = 0, ci = 0;
   for (var gy = 0; gy < level.h; gy++) {
     for (var gx = 0; gx < level.w; gx++) {
       if (!level.ground[gy * level.w + gx]) continue;
+      var lit = litCells[gy * level.w + gx];
       dummy.position.set(gx + 0.5, 0, gy + 0.5);
       dummy.updateMatrix();
       floorIM.setMatrixAt(fi, dummy.matrix);
-      var f = 0.9 + Math.random() * 0.2;
-      floorIM.setColorAt(fi, new T.Color(f, f, f));
+      floorIM.setColorAt(fi, groundTint(level.ground[gy * level.w + gx], pal.glow, lit));
       fi++;
       dummy.position.set(gx + 0.5, CFG.wallHeight, gy + 0.5);
       dummy.updateMatrix();
       ceilIM.setMatrixAt(ci, dummy.matrix);
+      ceilIM.setColorAt(ci, ceilTint(pal.glow, lit));
       ci++;
     }
   }
@@ -744,16 +929,57 @@ function moveCircle(px, py, dx, dy, r) {
   return { x: px, y: py };
 }
 
+/* Ground type under a cell: 0 void, 1 floor, 2 mud, 3 lava. Outside the map
+   reads as 0, so a position that has somehow escaped the grid is treated as a
+   chasm rather than as floor. */
+function groundAt(cx, cy) {
+  if (!currentLevel) return 0;
+  var L = currentLevel;
+  if (cx < 0 || cy < 0 || cx >= L.w || cy >= L.h) return 0;
+  return L.ground[cy * L.w + cx];
+}
+
+/* Instance tint for a ground cell. There is one floor texture and one floor
+   material for the whole level, so terrain type is expressed entirely through
+   this multiplier -- which is why lava can be over 1.0 per channel: the value
+   multiplies the diffuse term and blows the hot channels out to white-hot. */
+/* Multiply an [r,g,b] triple by the per-instance jitter and wrap it in a Color.
+   Channels above 1.0 are fine: the value scales the diffuse term, which is how
+   a lit cell blows out to white-hot without a second material. */
+function tintOf(rgb, j) {
+  return new T.Color(rgb[0] * j, rgb[1] * j, rgb[2] * j);
+}
+
+function groundTint(g, glow, lit) {
+  var j = 0.9 + Math.random() * 0.2;      // repetition jitter, as before
+  var rgb = g === 3 ? [1.7, 0.45, 0.12]
+          : g === 2 ? [0.40, 0.46, 0.26]
+          : [1, 1, 1];
+  if (lit) rgb = rgb.map(function (v, k) { return v * glow[k]; });
+  return tintOf(rgb, j);
+}
+
+/* The ceiling under a lit cell takes the glow directly: a lamp whose pool of
+   light you can see is the cue that reads at a glance, and the floor is the
+   surface you are standing on, so it should stay legible as terrain. */
+function ceilTint(glow, lit) {
+  return tintOf(lit ? glow : [1, 1, 1], 0.9 + Math.random() * 0.2);
+}
+
 function updatePlayer(dt) {
   // movement is yaw-only: pitch never affects velocity
   var fx = -Math.sin(P.yaw), fz = -Math.cos(P.yaw);
   var rx = Math.cos(P.yaw), rz = -Math.sin(P.yaw);
+
+  var here = groundAt(Math.floor(P.x), Math.floor(P.y));
+  var slow = here === 2 ? CFG.mudScale : 1;
 
   var wishX = 0, wishZ = 0, speed = 0;
   if (keys['KeyW'] || keys['ArrowUp']) { wishX += fx; wishZ += fz; speed = CFG.fwdSpeed; }
   if (keys['KeyS'] || keys['ArrowDown']) { wishX -= fx; wishZ -= fz; speed = CFG.backSpeed; }
   if (keys['KeyA']) { wishX -= rx; wishZ -= rz; speed = CFG.strafeSpeed; }
   if (keys['KeyD']) { wishX += rx; wishZ += rz; speed = CFG.strafeSpeed; }
+  speed *= slow;
 
   var len = Math.hypot(wishX, wishZ);
   if (len > 0) {
@@ -818,6 +1044,13 @@ var swallowFirstMove = false;
 window.addEventListener('keydown', function (e) {
   keys[e.code] = true;
   if (e.code === 'Space') { e.preventDefault(); }
+  // Escape and Tab both open the sector picker; Tab while it is open closes it
+  // again, which is the only way back to a level without finishing one.
+  if (e.code === 'Escape' || e.code === 'Tab') {
+    e.preventDefault();
+    if (LEVELS.length > 1) togglePicker();
+    return;
+  }
   audioResume();
 });
 window.addEventListener('keyup', function (e) {
@@ -1337,6 +1570,19 @@ function tryFire() {
   return true;
 }
 
+/* Standing in lava burns; standing in mud does not. Deliberately asymmetric:
+   a hazard the player must cross under fire is interesting, a hazard that
+   merely slows them is scenery. */
+var lavaT = 0;
+function updateTerrain(dt) {
+  if (groundAt(Math.floor(P.x), Math.floor(P.y)) !== 3) { lavaT = 0; return; }
+  lavaT -= dt;
+  if (lavaT > 0) return;
+  lavaT = CFG.lavaStep;
+  sfx('pain');
+  hurtPlayer(CFG.lavaDps * CFG.lavaStep);
+}
+
 function hurtPlayer(dmg) {
   if (playerDead || dmg <= 0) return;
   // armor eats 50% until it runs out
@@ -1704,6 +1950,7 @@ function completeLevel() {
   sfx('exit');
   var next = levelIndex + 1;
   var last = next >= LEVELS.length;
+  if (next < LEVELS.length) markReached(next);
   var o = document.getElementById('overlay');
   o.classList.remove('hidden');
   o.innerHTML =
@@ -1712,12 +1959,116 @@ function completeLevel() {
     '<p>Kills ' + stats.kills + ' &nbsp;/&nbsp; Shots ' + stats.shots +
     ' &nbsp;/&nbsp; Accuracy ' + (stats.shots ? Math.round(100 * stats.hits / stats.shots) : 0) + '%</p>' +
     '<div class="row"><button class="go" id="btn-next">' +
-    (last ? 'PLAY AGAIN' : 'CONTINUE') + '</button></div>';
+    (last ? 'PLAY AGAIN' : 'CONTINUE') + '</button>' +
+    (LEVELS.length > 1 ? '<button class="go" id="btn-pick">SELECT SECTOR</button>' : '') +
+    '</div>';
   var b = document.getElementById('btn-next');
   if (b) b.addEventListener('click', function () {
     o.classList.add('hidden');
     loadLevel(last ? 0 : next);
   });
+  var pb = document.getElementById('btn-pick');
+  if (pb) pb.addEventListener('click', function () { showPicker(); });
+}
+
+/* =====================================================================
+   [13b] PICKER -- sector select with procedurally drawn thumbnails
+
+   The ASCII map is already the picture, so a thumbnail is free: one fillRect
+   per cell, coloured by the same legend the parser uses. No renderer round
+   trip, no screenshot, no texture upload -- five 120x60 canvases cost less
+   than one 64x64 texture and they stay crisp because they are not textured.
+   ===================================================================== */
+
+/* One colour per legend class. Wall chars keep their own identity here too, so
+   the thumbnail of a brick map reads as brick before you have played it. */
+var THUMB = {
+  '#': '#5b5668', '%': '#8a3a26', '*': '#7a2438', '=': '#3d6060',
+  '.': '#191519', ',': '#2c3320', '~': '#b8481a', '_': '#05040a',
+  'D': '#8a6a20', 'S': '#8a6a20', 'L': '#b8902a',
+  'p': '#7cf07c', 'x': '#ff3b1f', 'l': '#f0e0a0',
+  'z': '#c05050', 'i': '#d07030', 'd': '#a03060', 'c': '#e04040',
+  'h': '#60d060', 'H': '#60f060', 'a': '#d0c040', 'A': '#40c0d0',
+  'r': '#4060d0', 'R': '#4080f0', 'k': '#f04040', 'K': '#4040f0',
+  'b': '#6a7a30', '2': '#c0a060', '3': '#c0a060', '4': '#60a0c0'
+};
+
+function thumbOf(rows, fog, scale) {
+  scale = scale || 3;
+  var h = rows.length, w = rows[0].length;
+  var cv = document.createElement('canvas');
+  cv.width = w * scale; cv.height = h * scale;
+  var g = cv.getContext('2d');
+  // background is the level's own fog colour, so the picker previews the mood
+  g.fillStyle = '#' + ('000000' + (fog >>> 0).toString(16)).slice(-6);
+  g.fillRect(0, 0, cv.width, cv.height);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var col = THUMB[rows[y][x]];
+      if (col === undefined) continue;
+      g.fillStyle = col;
+      g.fillRect(x * scale, y * scale, scale, scale);
+    }
+  }
+  return cv;
+}
+
+/* Progress lives in localStorage, which a file:// origin may refuse outright, so
+   every access is guarded and the fallback is a plain object that dies with the
+   tab. Losing your progress is not a crash. */
+var SAVE_KEY = 'hellgrid.progress';
+var progress = (function () {
+  try {
+    var raw = window.localStorage.getItem(SAVE_KEY);
+    var p = raw ? JSON.parse(raw) : null;
+    if (p && typeof p.reached === 'number') return p;
+  } catch (e) { /* opaque origin or private mode */ }
+  return { reached: 0 };
+})();
+
+function markReached(index) {
+  if (index <= progress.reached) return;
+  progress.reached = index;
+  try { window.localStorage.setItem(SAVE_KEY, JSON.stringify(progress)); }
+  catch (e) { /* nothing to do: the in-memory value still works this session */ }
+}
+
+function pickerOpen() {
+  var o = document.getElementById('overlay');
+  return o && !o.classList.contains('hidden') && !!document.getElementById('lv-row');
+}
+
+function togglePicker() {
+  if (pickerOpen()) document.getElementById('overlay').classList.add('hidden');
+  else showPicker();
+}
+
+function showPicker() {
+  var o = document.getElementById('overlay');
+  o.classList.remove('hidden');
+  o.innerHTML =
+    '<h1>HELLGRID</h1><h2>SELECT SECTOR</h2>' +
+    '<p>WASD or arrows to move, mouse or Q/E to turn, Space or Ctrl to fire. ' +
+    'Locked sectors open as you clear the one before them.</p>' +
+    '<div class="row" id="lv-row"></div>';
+  var row = document.getElementById('lv-row');
+  for (var i = 0; i < LEVELS.length; i++) {
+    var def = LEVELS[i];
+    var btn = document.createElement('button');
+    btn.className = 'lv';
+    // Locked sectors stay visible and disabled: a greyed-out map you cannot
+    // read the shape of is more tempting than one that is simply absent.
+    btn.disabled = i > progress.reached;
+    var rows = def.rows;
+    btn.appendChild(thumbOf(rows, def.fog, 3));
+    var cap = document.createElement('span');
+    cap.textContent = (i + 1) + '. ' + def.name;
+    btn.appendChild(cap);
+    btn.addEventListener('click', (function (idx) {
+      return function () { o.classList.add('hidden'); loadLevel(idx); };
+    })(i));
+    row.appendChild(btn);
+  }
 }
 
 /* =====================================================================
@@ -2349,8 +2700,10 @@ var frames = 0, firstFrameDone = false;
 var fpsSamples = [], fps = 0;
 
 function update(dt) {
+  if (pickerOpen()) return;      // the world is frozen while a menu is up
   clock += dt;
   if (!playerDead) updatePlayer(dt);
+  if (!playerDead) updateTerrain(dt);
   // The field is repainted before the enemies read it, so nobody chases last
   // tick's geometry. 4 Hz is plenty: the player crosses a cell in ~0.2s.
   flowT -= dt;
@@ -2410,6 +2763,8 @@ function loadLevel(index) {
   spawnMapItems(level);
   P.x = level.start.x;
   P.y = level.start.y;
+  P.yaw = openYaw(level);
+  P.pitch = 0;
   P.vx = P.vy = 0;
   playerDead = false;
   levelDone = false;
@@ -2423,6 +2778,26 @@ function loadLevel(index) {
   return level;
 }
 
+/* Which way should the player be facing at spawn?
+
+   Every map puts the start in the top-left corner, so yaw 0 -- which is "north",
+   into row 0 -- points every player at a wall on frame one. Instead, look down
+   each of the four cardinal rays from the start cell and face the longest one.
+   Forward is (-sin yaw, -cos yaw), so the yaw for each direction falls out. */
+var YAW_FOR = [Math.PI / 2, -Math.PI / 2, 0, Math.PI];   // -x, +x, -z, +z
+var RAY_DX = [-1, 1, 0, 0], RAY_DZ = [0, 0, -1, 1];
+
+function openYaw(level) {
+  var cx = Math.floor(level.start.x), cy = Math.floor(level.start.y);
+  var best = 0, bestLen = -1;
+  for (var k = 0; k < 4; k++) {
+    var len = 0, x = cx, z = cy;
+    while (!isSolid(x, z) && len < level.w) { x += RAY_DX[k]; z += RAY_DZ[k]; len++; }
+    if (len > bestLen) { bestLen = len; best = k; }
+  }
+  return YAW_FOR[best];
+}
+
 function init() {
   try {
     initRenderer();
@@ -2434,6 +2809,9 @@ function init() {
   loadLevel(0);
   window.addEventListener('resize', onResize);
   requestAnimationFrame(frame);
+  // The world is already rendering behind this, so the first frame the player
+  // picks is a live one rather than a fade-in from black.
+  if (LEVELS.length > 1) showPicker();
 }
 
 init();
@@ -2476,6 +2854,16 @@ window.__game = {
     }) : [];
   },
   isSolidAt: function (x, y) { return isSolid(Math.floor(x), Math.floor(y)); },
+  // Void is impassable but draws nothing, so a test that wants to find one has
+  // to ask the grid rather than look at the screen. This asks the solidity
+  // sentinel specifically, not "has no ground": a shut door has no ground of
+  // its own and is not a pit.
+  isVoid: function (x, y) {
+    if (!currentLevel) return false;
+    var L = currentLevel;
+    if (x < 0 || y < 0 || x >= L.w || y >= L.h) return false;
+    return L.solid[y * L.w + x] === VOID_SOLID;
+  },
   losClear: function (x0, y0, x1, y1) { return losClear(x0, y0, x1, y1); },
   debug: {
     teleport: function (x, y) { P.x = x; P.y = y; P.vx = P.vy = 0; },
@@ -2528,6 +2916,31 @@ window.__game = {
       return Array.prototype.slice.call(flowDist);
     },
     alertNoise: function (x, y, r) { alertNoise(x, y, r == null ? 16 : r); },
+    /* Parse every campaign map without loading any of them.
+
+       parseMap throws on a ragged row, an unknown char or a missing start/exit,
+       but it only ever sees the one map being loaded -- so a typo in map 4 would
+       sit there until the campaign reached it. This checks all of them at once,
+       and adds the one thing parseMap cannot see: whether the exit is actually
+       reachable from the start. A walled-off exit is a map that cannot be won. */
+    validateMaps: function () {
+      var out = [];
+      for (var i = 0; i < LEVELS.length; i++) {
+        var rec = { i: i, name: LEVELS[i].name, theme: LEVELS[i].theme };
+        try {
+          var L = parseMap(LEVELS[i]);
+          rec.w = L.w; rec.h = L.h;
+          rec.enemies = L.spawns.length;
+          rec.items = L.items.length;
+          rec.reachable = mapReachesExit(L);
+        } catch (e) {
+          rec.error = String(e.message || e);
+          if (e.stack) rec.stack = String(e.stack).split('\n').slice(1, 3).join(' | ');
+        }
+        out.push(rec);
+      }
+      return out;
+    },
     // Contact sheet of every authored sprite, drawn through the real
     // getSpriteTex pipeline at an integer scale. Level geometry, camera and
     // lighting all get in the way of judging 16px art; this does not.

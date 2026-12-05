@@ -118,6 +118,49 @@ def c_pixels(page) -> None:
           f"stddev={stats['stddev']:.1f} {stats['w']}x{stats['h']}")
 
 
+def c_picker(page) -> None:
+    """The boot picker: one drawn thumbnail per map, unseen sectors locked.
+
+    This runs before the gameplay checks and leaves the overlay dismissed, so
+    everything after it drives a live world. That ordering is the whole test --
+    if the picker fails to open, or fails to close on click, every gameplay
+    check downstream fails for a reason that has nothing to do with gameplay.
+    """
+    state = page.evaluate("""() => {
+        const o = document.getElementById('overlay');
+        const row = document.getElementById('lv-row');
+        const btns = row ? [...row.querySelectorAll('button.lv')] : [];
+        return {
+            visible: !o.classList.contains('hidden'),
+            n: btns.length,
+            enabled: btns.filter(b => !b.disabled).length,
+            maps: (window.__game.debug.validateMaps() || []).length,
+            canvases: btns.filter(b => b.querySelector('canvas')).length,
+            drawn: btns.map(b => {
+                const c = b.querySelector('canvas');
+                if (!c) return -1;
+                const g = c.getContext('2d');
+                const d = g.getImageData(0, 0, c.width, c.height).data;
+                const seen = new Set();
+                for (let i = 0; i < d.length; i += 4) seen.add(d[i] << 16 | d[i+1] << 8 | d[i+2]);
+                return seen.size;
+            })
+        };
+    }""")
+    check("the boot picker offers every map", state["visible"] and state["n"] == state["maps"] and state["n"] > 0,
+          str(state))
+    check("picker thumbnails are drawn", state["canvases"] == state["n"] and
+          all(u > 1 for u in state["drawn"]), str(state["drawn"]))
+    # Fresh progress means sector 1 only. A picker where everything is unlocked
+    # is not a campaign, it is a map viewer.
+    check("unseen sectors start locked", state["enabled"] == 1, f"enabled={state['enabled']}")
+
+    page.click("#lv-row button.lv:not([disabled])")
+    page.wait_for_timeout(120)
+    gone = page.evaluate("document.getElementById('overlay').classList.contains('hidden')")
+    check("picking a sector dismisses the picker", gone, "overlay still visible")
+
+
 def c_movement(page) -> None:
     """WASD moves the player, and never inside geometry."""
     page.evaluate("window.__game.debug.clearKeys()")
@@ -255,6 +298,55 @@ def c_combat(page) -> None:
     check("LOS finds open pairs", los["openPair"] > 10, str(los))
 
 
+def c_campaign(page) -> None:
+    """M5: every map in the campaign parses, and its exit is reachable.
+
+    parseMap only ever sees the map being loaded, so a ragged row in map 4 stays
+    broken until the campaign reaches it. This parses all of them in one go.
+    Reachability is the part parseMap structurally cannot check: a map can be
+    perfectly well-formed and still be unwinnable.
+    """
+    maps = page.evaluate("window.__game.debug.validateMaps()")
+    bad = [m for m in maps if m.get("error")]
+    check("every campaign map parses", not bad,
+          "; ".join(f"map {m['i']} {m['name']}: {m['error']}" for m in bad) or f"{len(maps)} maps")
+
+    cut = [m for m in maps if not m.get("error") and not m.get("reachable")]
+    check("every campaign exit is reachable from its start", not cut,
+          "; ".join(f"map {m['i']} {m['name']}" for m in cut) or
+          f"{len(maps)} maps")
+
+    # A one-map campaign would pass both checks above and be a very quiet M5.
+    check("the campaign has more than one map", len(maps) >= 3, f"{len(maps)} maps")
+
+    # --- void pits are impassable, on every map that uses them -------------
+    # A void cell has no floor, no ceiling and no geometry: the only thing that
+    # makes it read as a pit is that collision says no. If isSolidAt ever stops
+    # agreeing with the map validator's WALL set, maps get silently unwinnable.
+    voids = page.evaluate("""() => {
+        const g = window.__game;
+        const n = g.debug.validateMaps().length;
+        const restore = g.level.index;
+        let cells = 0, blocked = 0, maps = 0;
+        for (let i = 0; i < n; i++) {
+            g.debug.setLevel(i);
+            const L = g.level;
+            let v = 0, b = 0;
+            for (let y = 0; y < L.h; y++) {
+                for (let x = 0; x < L.w; x++) {
+                    if (g.isVoid(x, y)) { v++; if (g.isSolidAt(x + 0.5, y + 0.5)) b++; }
+                }
+            }
+            if (v) { maps++; cells += v; blocked += b; }
+        }
+        // Leave the level we arrived on: the checks below assume a known map.
+        g.debug.setLevel(restore);
+        return {maps, cells, blocked};
+    }""")
+    check("void cells exist somewhere in the campaign", voids["cells"] > 0, str(voids))
+    check("every void cell blocks the player", voids["cells"] == voids["blocked"], str(voids))
+
+
 def c_content(page) -> None:
     """M3: doors open, pickups apply, reaching the exit completes the level."""
     page.evaluate("window.__game.debug.clearKeys()")
@@ -323,6 +415,22 @@ def c_content(page) -> None:
     check("reaching the exit completes the level", not overlay["hidden"], str(overlay))
     check("the exit overlay offers a way on", "CONTINUE" in overlay["text"] or "COMPLETE" in overlay["text"],
           overlay["text"])
+
+    # --- progression: clearing a sector unlocks the next one ----------------
+    page.click("#overlay #btn-next")
+    page.wait_for_timeout(200)
+    idx = page.evaluate("window.__game.level.index")
+    check("continue advances to the next sector", idx == 1, f"index={idx}")
+    page.keyboard.press("Tab")
+    page.wait_for_timeout(120)
+    unlocked = page.evaluate("""() => {
+        const b = [...document.querySelectorAll('#lv-row button.lv')];
+        return b.map(x => !x.disabled);
+    }""")
+    check("clearing a sector unlocks the next", unlocked[:2] == [True, True] and
+          all(u is (i < 2) for i, u in enumerate(unlocked)), str(unlocked))
+    page.keyboard.press("Tab")   # back into the world for the AI checks
+    page.wait_for_timeout(80)
 
 
 def c_ai(page) -> None:
@@ -423,6 +531,13 @@ def c_ai(page) -> None:
             }
             return null;
         }""", routed["id"])
+    a = None
+    # The field is repainted at 4 Hz, so the first read after teleporting the
+    # player still describes the OLD source cell -- the previous check left the
+    # player on the exit tile, which is three steps from where this one spawns
+    # the grunt. Let it repaint before taking the baseline, or the comparison is
+    # stale-field-against-fresh-field and measures the repaint, not the routing.
+    page.wait_for_timeout(400)
     a = field_dist()
     page.wait_for_timeout(1500)
     b = field_dist()
@@ -495,10 +610,12 @@ def main() -> int:
             c_webgl(page)
             c_console(page, console_errors)
             c_pixels(page)
+            c_picker(page)
             c_movement(page)
             c_arrow_turn(page)
             c_collision(page)
             c_combat(page)
+            c_campaign(page)
             c_content(page)
             c_ai(page)
             page.wait_for_timeout(300)
