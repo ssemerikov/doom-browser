@@ -74,14 +74,14 @@ html, body {
   transition: opacity 120ms linear;
 }
 
+/* The face lives inside the status bar as its first slot. Its backing store is
+   64x64 and the bar is 64px tall, so it maps 1:1 and never rescales. */
 #face {
-  position: absolute;
-  left: 50%;
-  bottom: var(--hud-h);
-  transform: translateX(-50%);
+  flex: 0 0 64px;
   width: 64px;
   height: 64px;
-  display: none; /* revealed once the status face is drawn */
+  background: #100a0d;
+  border-right: 1px solid #241016;
 }
 
 /* ---- status bar ---- */

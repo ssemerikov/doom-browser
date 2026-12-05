@@ -1100,7 +1100,8 @@ function updateProjectiles(dt) {
       (p.x - P.x) * (p.x - P.x) + (p.y - P.y) * (p.y - P.y) < (p.r + 0.3) * (p.r + 0.3);
     if (p.life <= 0 || hitPlayer || isSolid(Math.floor(p.x), Math.floor(p.y))) {
       if (hitPlayer && !playerDead) {
-        hurtPlayer(p.dmg[0] + Math.floor(Math.random() * (p.dmg[1] - p.dmg[0] + 1)));
+        hurtPlayer(p.dmg[0] + Math.floor(Math.random() * (p.dmg[1] - p.dmg[0] + 1)),
+                   p.x, p.y);
         sfx('boom', panOf(p.x, p.y));
       }
       dropProjectile(i);
@@ -1115,7 +1116,7 @@ function releaseAttack(e, dist, sees) {
   var shot = e.def.shot;
   if (dist <= e.def.meleeRange && sees) {
     var lo = e.def.meleeDmg[0], hi = e.def.meleeDmg[1];
-    hurtPlayer(lo + Math.floor(Math.random() * (hi - lo + 1)));
+    hurtPlayer(lo + Math.floor(Math.random() * (hi - lo + 1)), e.x, e.y);
     sfx('claw', panOf(e.x, e.y));
     return true;
   }
@@ -1317,8 +1318,9 @@ function updateTerrain(dt) {
   hurtPlayer(CFG.lavaDps * CFG.lavaStep);
 }
 
-function hurtPlayer(dmg) {
+function hurtPlayer(dmg, fromX, fromY) {
   if (playerDead || dmg <= 0) return;
+  glanceAt(fromX, fromY);
   // armor eats 50% until it runs out
   if (P.armor > 0) {
     var absorbed = Math.min(P.armor, Math.ceil(dmg / 2));
@@ -1619,7 +1621,7 @@ function explodeProp(pr) {
     if (e.state === 'dead') continue;
     if (Math.hypot(e.x - pr.x, e.y - pr.y) < R) hurtEnemy(e, 30 + Math.floor(Math.random() * 25));
   }
-  if (Math.hypot(P.x - pr.x, P.y - pr.y) < R) hurtPlayer(18);
+  if (Math.hypot(P.x - pr.x, P.y - pr.y) < R) hurtPlayer(18, pr.x, pr.y);
 }
 
 /* --- doors ------------------------------------------------------------- */
@@ -2465,15 +2467,14 @@ function flushHUD() {
    These live on DOM canvases layered over the WebGL viewport rather than in
    the scene: nothing clips them at the near plane, fog cannot tint them, and
    the FOV cannot stretch them when it changes. They go through the same
-   char-map pipeline as the enemies -- spriteGrid() mirrors the half-row and
-   generates the rim -- so gun art is data in the same shape as SPRITE_ART.
+   char-map pipeline as the enemies, via gridFromChars() -- which does NOT
+   mirror, unlike the spriteGrid() the enemies use.
 
-   GUN_ART below is GENERATED. tools/guns.py holds the profile it came from
-   (a width and a material per scanline) and reproduces it verbatim with
-   `tools/guns.py --emit`; edit that, not this block. A row is a 16-char LEFT
-   HALF that gets mirrored to 32, and half index 15 is the centreline: it
-   lands on BOTH centre columns, which is why every row ends in a bright char
-   and why a dark centreline is a bug (it draws a 2px seam down the gun).
+   GUN_ART below is GENERATED. tools/guns.py holds the runs it came from
+   (an absolute column span, a material and an optional slot per scanline) and
+   rewrites this block with `tools/guns.py --write`; edit that, not here.
+   Rows are full 32-column width precisely so a gun can sit off-centre, which
+   is most of what separates a view model from a lump.
    ===================================================================== */
 
 var GUN_PAL = {
@@ -2660,6 +2661,178 @@ function drawGun() {
 }
 
 /* =====================================================================
+   [12c] STATUS FACE -- the head in the bar.
+
+   Four authored states (calm / hurt / rough / gore) plus a gaze that is NOT
+   art: the pupils are painted over the sockets at draw time, so one head
+   covers every direction the player has been shot from. tools/faces.py
+   generates FACE_ART below; edit that file, not this block.
+   ===================================================================== */
+
+var FACE_PAL = {
+  h: '#2b1a12',   // hair
+  s: '#c08a63',   // skin
+  d: '#7d5238',   // skin shadow
+  w: '#ded6c4',   // eye white
+  b: '#2f5f9e',   // iris
+  m: '#40161a',   // mouth
+  t: '#d8cfbc',   // teeth
+  r: '#9c1410',   // blood
+  k: '#0a0a0e',   // nostril
+  v: '#4a4450'    // shoulder plate
+};
+
+var FACE_ART = {
+  calm: [
+    '     hhhhhhhhhh     ',
+    '    hhhhhhhhhhhh    ',
+    '   hhsssssssssshh   ',
+    '   hhhsssssssshhh   ',
+    '   hsdddssssdddsh   ',
+    '   hsswbssssbwssh   ',
+    '   hssddssssddssh   ',
+    '   hdssssssssssdh   ',
+    '   hdssssddssssdh   ',
+    '   hdssssddssssdh   ',
+    '   hdsssskkssssdh   ',
+    '   hdsssmmmmsssdh   ',
+    '   hdssssssssssdh   ',
+    '     dssssssssd     ',
+    '      dssssssd      ',
+    '       ssssss       ',
+    '   vvvvvvvvvvvvvv   ',
+    '  vvvvvvvvvvvvvvvv  ',
+    '  vvmmmmmmmmmmmmvv  ',
+    '  vvvvvvvvvvvvvvvv  ',
+  ],
+  hurt: [
+    '     hhhhhhhhhh     ',
+    '    hhhhhhhhhhhh    ',
+    '   hhsssssssssshh   ',
+    '   hhhsssssssshhh   ',
+    '   hsdddssssdddsh   ',
+    '   hsswbssssbwssh   ',
+    '   hssddssssddssh   ',
+    '   hdssssssssssdh   ',
+    '   hdsrssddssssdh   ',
+    '   hdssssddssrsdh   ',
+    '   hdsssskkssssdh   ',
+    '   hssttttttttssh   ',
+    '   hdssssssssssdh   ',
+    '     dssssssssd     ',
+    '      dssssssd      ',
+    '       ssssss       ',
+    '   vvvvvvvvvvvvvv   ',
+    '  vvvvvvvvvvvvvvvv  ',
+    '  vvmmmmmmmmmmmmvv  ',
+    '  vvvvvvvvvvvvvvvv  ',
+  ],
+  rough: [
+    '     hhhhhhhhhh     ',
+    '    hhhhhhhhhhhh    ',
+    '   hhsssssssssshh   ',
+    '   hhhsssssssshhh   ',
+    '   hsdddssssdddsh   ',
+    '   hsswbssssbwssh   ',
+    '   hssddssssddssh   ',
+    '   hdssssssssssdh   ',
+    '   hdssssddsssrdh   ',
+    '   hdrsssddssssdh   ',
+    '   hdsrsskkssssdh   ',
+    '   hsmtttttttrmsh   ',
+    '   hssssmmmmssssh   ',
+    '     dssssssssd     ',
+    '      dssssssd      ',
+    '       ssssss       ',
+    '   vvvvvvvvvvvvvv   ',
+    '  vvvvvvvvvvvvvvvv  ',
+    '  vvmmmmmmmmmmmmvv  ',
+    '  vvvvvvvvvvvvvvvv  ',
+  ],
+  gore: [
+    '     hhhhhhhhhh     ',
+    '    hhhhhhhhhhhh    ',
+    '   hhsssssssssshh   ',
+    '   hhhsssrrssshhh   ',
+    '   hsdddssssdddsh   ',
+    '   hsswbssssbwssh   ',
+    '   hssddssssddssh   ',
+    '   hrssssssssssdh   ',
+    '   hdrsssddssssdh   ',
+    '   hdssssddsssrdh   ',
+    '   hdsssskkssrsdh   ',
+    '   hssmmttttmmssh   ',
+    '   hssmkkkkkkmssh   ',
+    '     dssssssssd     ',
+    '      dssssssd      ',
+    '       ssssss       ',
+    '   vvvvvvvvvvvvvv   ',
+    '  vvvvvvvvvvvvvvvv  ',
+    '  vvmmmmmmmmmmmmvv  ',
+    '  vvvvvvvvvvvvvvvv  ',
+  ],
+};
+
+/* Authored socket columns per eye, and the pixel order within each: the left
+   eye is white-then-iris, the right iris-then-white, so the pair reads as one
+   face looking forward rather than as two blue dots. */
+var FACE_EYE_ROW = 5;
+var FACE_EYES = [[6, 7], [12, 13]];
+
+function faceTier(hp) {
+  if (hp >= 80) return 'calm';
+  if (hp >= 60) return 'hurt';
+  if (hp >= 40) return 'rough';
+  return 'gore';
+}
+
+var face = { el: null, gx: 0, hold: 0, key: '' };
+
+/* Where the last damage came from, in screen terms. The angle is taken against
+   the view direction rather than the world axes: the face should glance at what
+   hit you relative to where you are looking, which is all the player can read. */
+function glanceAt(fromX, fromY) {
+  if (fromX === undefined || fromX === null) return;
+  var dx = fromX - P.x, dz = fromY - P.y;
+  if (dx * dx + dz * dz < 0.04) return;         // same cell: no direction
+  var fwd = dx * -Math.sin(P.yaw) + dz * -Math.cos(P.yaw);
+  var side = dx * Math.cos(P.yaw) + dz * -Math.sin(P.yaw);
+  var rel = Math.atan2(side, fwd);              // 0 ahead, positive to the right
+  face.gx = clamp(Math.round(rel / (Math.PI / 3)), -1, 1);
+  face.hold = 0.9;
+}
+
+function drawFace() {
+  var c = face.el;
+  if (!c || !FACE_ART.calm) return;
+  var tier = faceTier(P.hp);
+  var key = tier + '|' + face.gx;
+  if (key === face.key) return;
+  face.key = key;
+
+  var g = c.getContext('2d');
+  g.clearRect(0, 0, c.width, c.height);
+  var grid = gridFromChars(FACE_ART[tier], FACE_PAL);
+  var row = grid[FACE_EYE_ROW];
+
+  // Slide the eyes: blank every authored eye pixel in the face window, then put
+  // the white-and-iris pair down at the glanced position. Without the blanking
+  // pass a slid eye leaves its original pixel behind and reads as a smear.
+  for (var x = 0; x < row.length; x++) {
+    if (row[x] === FACE_PAL.w || row[x] === FACE_PAL.b) row[x] = FACE_PAL.s;
+  }
+  for (var e = 0; e < 2; e++) {
+    var order = e ? ['b', 'w'] : ['w', 'b'];
+    row[FACE_EYES[e][0] + face.gx] = FACE_PAL[order[0]];
+    row[FACE_EYES[e][1] + face.gx] = FACE_PAL[order[1]];
+  }
+
+  var scale = Math.floor(Math.min(c.width, c.height) / 20);
+  paintGrid(g, grid, scale, Math.floor((c.width - 20 * scale) / 2),
+            Math.floor((c.height - 20 * scale) / 2));
+}
+
+/* =====================================================================
    [15] LOOP -- fixed-step logic, variable-rate render
    ===================================================================== */
 
@@ -2683,6 +2856,13 @@ function update(dt) {
   updateDoors(dt);
   if (!playerDead) checkExit();
   if (fireCooldown > 0) fireCooldown -= dt;
+  // The glance holds for a moment after the last hit, then snaps back to centre.
+  // Snapping is right: easing reads as the head turning, and at 20px there is no
+  // head to turn.
+  if (face.hold > 0) {
+    face.hold -= dt;
+    if (face.hold <= 0) face.gx = 0;
+  }
   if (!playerDead && (firing || keys['Space'] || keys['ControlLeft'])) tryFire();
 }
 
@@ -2701,6 +2881,7 @@ function frame(now) {
   updateCamera();
   updateBillboards();
   drawGun();
+  drawFace();
   flushHUD();
   renderer.render(scene, camera);
   frames++;
@@ -2777,6 +2958,7 @@ function init() {
   }
   onResize();
   vm.gun = document.getElementById('gun');
+  face.el = document.getElementById('face');
   drawHitMarker();
   loadLevel(0);
   window.addEventListener('resize', onResize);
@@ -2871,7 +3053,12 @@ window.__game = {
     propPositions: function () {
       return props.map(function (p) { return { kind: p.kind, x: p.x, y: p.y, hp: p.hp }; });
     },
-    hurtPlayer: function (n) { hurtPlayer(n); },
+    // Forwarded whole, including the source cell: the status face glances at
+    // whatever hurt you, and a hook that dropped the coordinates could not test it.
+    hurtPlayer: function (n, fromX, fromY) { hurtPlayer(n, fromX, fromY); },
+    // Pins health exactly. Armor absorbs a variable share of damage, so a check
+    // that wants a specific tier sets it rather than trying to shoot its way there.
+    setHp: function (n) { P.hp = clamp(Math.round(n), 0, P.hpMax); hudDirty = true; },
     revive: function () { revivePlayer(); },
     enemyPositions: function () {
       return liveEnemies().map(function (e) {

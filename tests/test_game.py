@@ -435,6 +435,97 @@ def c_drawcalls(page) -> None:
           f"{[s['i'] for s in trace if s['worst'] > DC_TARGET]}")
 
 
+# The face is 20x20 and has four authored states. These are the health bands the
+# game maps onto them; the test re-derives them so a silent change to the game's
+# thresholds shows up as a failure here rather than as a face that never grimaces.
+FACE_BANDS = [(100, "calm"), (70, "hurt"), (50, "rough"), (20, "gore")]
+
+
+def c_face(page) -> None:
+    """The status-bar face: drawn, tiered by health, and watching what hits you.
+
+    Everything is read out of the canvas backing store, not a screenshot: the
+    element is 64x64 and never rescaled, so getImageData sees exactly the pixels
+    the game painted, whatever CSS does to them on screen.
+    """
+    # A stable fingerprint of the drawn frame. Any change -- blood, a mouth, eyes
+    # slid two pixels -- moves it; an unchanged frame returns the same value.
+    probe = """(() => {
+        const c = document.getElementById('face');
+        if (!c) return null;
+        const g = c.getContext('2d');
+        const d = g.getImageData(0, 0, c.width, c.height).data;
+        let h = 0x811c9dc5, opaque = 0;
+        const colors = new Set();
+        for (let i = 0; i < d.length; i += 4) {
+            if (d[i + 3] === 0) continue;
+            opaque++;
+            colors.add((d[i] << 16) | (d[i + 1] << 8) | d[i + 2]);
+            h = (h ^ d[i]) * 16777619 >>> 0;
+            h = (h ^ d[i + 1]) * 16777619 >>> 0;
+            h = (h ^ d[i + 2]) * 16777619 >>> 0;
+        }
+        return { hash: h.toString(16), opaque, colors: colors.size,
+                 w: c.width, h: c.height };
+    })()"""
+
+    wired = page.evaluate(
+        """() => {
+            const c = document.getElementById('face');
+            const bar = document.getElementById('hud');
+            return !!c && !!bar && c.parentElement === bar;
+        }"""
+    )
+    check("the face is a slot in the status bar", wired)
+
+    page.evaluate("window.__game.debug.setHp(100)")
+    page.wait_for_timeout(120)
+    first = page.evaluate(probe)
+    if not check("the face paints pixels", first and first["opaque"] > 200,
+                 f"{first}"):
+        return
+    check("the face uses more than one colour", first["colors"] >= 5,
+          f"{first['colors']} distinct colours")
+
+    # --- tiers ----------------------------------------------------------
+    sigs = {}
+    for hp, name in FACE_BANDS:
+        page.evaluate(f"window.__game.debug.setHp({hp})")
+        page.wait_for_timeout(80)
+        sigs[name] = page.evaluate(probe)["hash"]
+    distinct = len(set(sigs.values()))
+    check("each health band draws its own face", distinct == len(FACE_BANDS),
+          f"{distinct} distinct frames across {list(sigs)}: {sigs}")
+
+    # --- gaze -----------------------------------------------------------
+    # Facing north (aimAt solves yaw for it), a hit from the east is on the right
+    # and a hit from the west on the left. Both must move the eyes, and both must
+    # snap back to centre once the glance expires.
+    page.evaluate("window.__game.debug.setHp(100)")
+    page.evaluate("window.__game.debug.clearKeys()")
+    pos = page.evaluate("() => [window.__game.player.x, window.__game.player.y]")
+    page.evaluate(f"window.__game.debug.aimAt({pos[0]}, {pos[1]} - 10)")
+    page.wait_for_timeout(60)
+    centre = page.evaluate(probe)["hash"]
+
+    page.evaluate(f"window.__game.debug.hurtPlayer(1, {pos[0]} + 6, {pos[1]})")
+    page.wait_for_timeout(60)
+    right = page.evaluate(probe)["hash"]
+    page.evaluate(f"window.__game.debug.hurtPlayer(1, {pos[0]} - 6, {pos[1]})")
+    page.wait_for_timeout(60)
+    left = page.evaluate(probe)["hash"]
+    check("the face glances toward the side it was hit from",
+          len({centre, right, left}) == 3,
+          f"centre/right/left: {centre} {right} {left}")
+
+    page.wait_for_timeout(1100)          # the glance holds for 0.9s
+    page.evaluate("window.__game.debug.setHp(100)")
+    page.wait_for_timeout(80)
+    back = page.evaluate(probe)["hash"]
+    check("the glance snaps back to centre", back == centre,
+          f"{back} vs {centre}")
+
+
 def c_perf(page) -> None:
     """The frame rate under software rasterisation, over a few seconds of play."""
     page.evaluate("window.__game.debug.setLevel(0)")
@@ -711,6 +802,7 @@ def main() -> int:
             c_console(page, console_errors)
             c_pixels(page)
             c_picker(page)
+            c_face(page)
             c_movement(page)
             c_arrow_turn(page)
             c_collision(page)

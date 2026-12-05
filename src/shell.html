@@ -15,9 +15,11 @@
   <!-- weapon + status face are DOM overlays, not in-scene: no near-plane
        clipping, no fog tint, no FOV distortion -->
   <canvas id="gun" width="320" height="200"></canvas>
-  <canvas id="face" width="64" height="64"></canvas>
 
   <div id="hud">
+    <!-- the face is the first slot in the bar, not an overlay: it belongs to
+         the readout, beside the numbers it comments on -->
+    <canvas id="face" width="64" height="64"></canvas>
     <div class="slot" id="slot-ammo"><b id="v-ammo">0</b><i>AMMO</i></div>
     <div class="slot" id="slot-health"><b id="v-health">100</b><i>HEALTH</i></div>
     <div class="slot" id="slot-armor"><b id="v-armor">0</b><i>ARMOR</i></div>
