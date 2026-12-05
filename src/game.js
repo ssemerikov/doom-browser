@@ -73,7 +73,10 @@ var CFG = {
   far: 60,
   fogNear: 8,
   fogFar: 34,
-  bobAmp: 0.0,         // DOOM bobs only the weapon; view bob off by default
+  bobAmp: 1.5,         // weapon bob, in ART PIXELS. DOOM bobs only the weapon;
+                       // the camera itself never moves, so this stays small.
+  gunKick: 5,           // art pixels the gun drops per shot, before decay
+  gunScale: 8,          // screen px per art pixel of the gun sprite
   doorRange: 1.7,       // how close before a door notices you
 
   // terrain. Mud is a slowdown; lava is a burn you have to cross quickly.
@@ -733,6 +736,8 @@ function updatePlayer(dt) {
   // arrow-key turning (also keeps the game playable without pointer lock)
   if (keys['ArrowLeft'] || keys['KeyQ']) P.yaw += CFG.keyTurn * dt;
   if (keys['ArrowRight'] || keys['KeyE']) P.yaw -= CFG.keyTurn * dt;
+
+  updateViewmodel(dt, Math.hypot(P.vx, P.vy) * slow);
 }
 
 function updateCamera() {
@@ -1263,6 +1268,8 @@ function tryFire() {
   fireCooldown = w.cooldown;
   stats.shots++;
   sfx(w.sfx);
+  vm.kick = 1;
+  vm.flash = 0.06;
   // A shot is heard, not just seen. The radius is the weapon's own reach, cut
   // off so the plasma rifle does not wake the entire map from across it.
   alertNoise(P.x, P.y, Math.min(w.range, 16));
@@ -1354,7 +1361,33 @@ function flashDamage() {
   setTimeout(function () { el.style.opacity = '0'; }, 90);
 }
 
-function flashHit() { /* crosshair kick -- wired in M6 with the weapon canvas */ }
+/* A hit landed. The hit marker is drawn once at boot and only its opacity is
+   toggled, so a chaingun at full rate still costs nothing per shot. */
+var hitTimer = 0;
+function flashHit() {
+  var el = document.getElementById('xh');
+  if (!el) return;
+  el.style.opacity = '1';
+  clearTimeout(hitTimer);
+  hitTimer = setTimeout(function () { el.style.opacity = '0'; }, 70);
+}
+
+/* Four ticks radiating from a gap at the centre: the classic hit marker, and
+   the only on-screen confirmation that a shot connected. */
+function drawHitMarker() {
+  var el = document.getElementById('xh');
+  if (!el) return;
+  var g = el.getContext('2d');
+  var n = el.width, c = n / 2;
+  var len = Math.max(2, Math.round(n / 8)), gap = Math.round(n / 5);
+  g.clearRect(0, 0, n, n);
+  g.fillStyle = '#ff5a3c';
+  for (var i = 0; i < 4; i++) {
+    var dx = (i & 1) ? 1 : -1, dy = (i & 2) ? 1 : -1;
+    var x = c + dx * gap, y = c + dy * gap;
+    g.fillRect(dx > 0 ? x : x - len, dy > 0 ? y : y - len, len, len);
+  }
+}
 
 /* =====================================================================
    [13] ITEMS -- pickups, doors, exit, barrels.
@@ -2147,14 +2180,14 @@ var SPRITE_PAL = {
 };
 var SPRITE_OUTLINE = '#08050a';
 
-/* char rows -> w*h colour grid, with a generated 1px dark rim. */
-function spriteGrid(art, pal) {
-  var h = art.length;
+/* char rows -> colour grid, with a generated 1px dark rim. */
+function gridFromChars(rows, pal) {
+  var h = rows.length;
   var grid = [];
   for (var y = 0; y < h; y++) {
-    var row = mirrorHalf(art[y]);
-    var line = new Array(row.length);
-    for (var x = 0; x < row.length; x++) line[x] = pal[row[x]] || null;
+    var s = rows[y];
+    var line = new Array(s.length);
+    for (var x = 0; x < s.length; x++) line[x] = pal[s[x]] || null;
     grid.push(line);
   }
   var w = grid[0].length;
@@ -2172,6 +2205,15 @@ function spriteGrid(art, pal) {
     out.push(line2);
   }
   return out;
+}
+
+/* Enemies and items are authored as 8- or 16-char halves and mirrored, which is
+   why they are cheap to draw and why they are always bilaterally symmetric.
+   View models do NOT go through here -- see gridFromChars(). */
+function spriteGrid(art, pal) {
+  var rows = [];
+  for (var y = 0; y < art.length; y++) rows.push(mirrorHalf(art[y]));
+  return gridFromChars(rows, pal);
 }
 
 /* Char-map -> CanvasTexture. One texture per frame, cached for the page
@@ -2418,6 +2460,206 @@ function flushHUD() {
 }
 
 /* =====================================================================
+   [12b] VIEWMODEL -- the gun in your hands, and the hit tick.
+
+   These live on DOM canvases layered over the WebGL viewport rather than in
+   the scene: nothing clips them at the near plane, fog cannot tint them, and
+   the FOV cannot stretch them when it changes. They go through the same
+   char-map pipeline as the enemies -- spriteGrid() mirrors the half-row and
+   generates the rim -- so gun art is data in the same shape as SPRITE_ART.
+
+   GUN_ART below is GENERATED. tools/guns.py holds the profile it came from
+   (a width and a material per scanline) and reproduces it verbatim with
+   `tools/guns.py --emit`; edit that, not this block. A row is a 16-char LEFT
+   HALF that gets mirrored to 32, and half index 15 is the centreline: it
+   lands on BOTH centre columns, which is why every row ends in a bright char
+   and why a dark centreline is a bug (it draws a 2px seam down the gun).
+   ===================================================================== */
+
+var GUN_PAL = {
+  k: '#0a0a0e',   // bore / shadow
+  d: '#232128',   // dark metal, and the dark flank of every gun
+  m: '#4e4c5a',   // mid metal
+  l: '#9a98ac',   // light metal -- the centreline tone
+  o: '#7a4a22',   // wood
+  y: '#ffd24a',   // amber: vents, brass, plasma coils
+  c: '#58c8ff'    // plasma
+};
+
+var GUN_ART = {
+  pistol: [
+    '                    dkkd        ',
+    '                    dkkd        ',
+    '                    dkkd        ',
+    '                    dmmd        ',
+    '                    dmmd        ',
+    '                    dmmd        ',
+    '                  dmmmmmmd      ',
+    '                  dmmmmmmd      ',
+    '                  dmmmmmmd      ',
+    '                  dmmmmmmd      ',
+    '                    dmmmd       ',
+    '                    dmmmd       ',
+    '                dooooooooood    ',
+    '                dooooooooood    ',
+    '                dooooooooood    ',
+    '                dooooooooood    ',
+    '                dooooooooood    ',
+    '                dddddddddddd    ',
+    '                dddddddddddd    ',
+    '                dkkkkkkkkkkd    ',
+  ],
+  shotgun: [
+    '                      dkkd      ',
+    '                      dkkd      ',
+    '                      dkkd      ',
+    '                      dkkd      ',
+    '                      dkkd      ',
+    '                      dkkd      ',
+    '                      dkkd      ',
+    '                      dkkd      ',
+    '                    dkkkkkkd    ',
+    '                    dkkkkkkd    ',
+    '                    dkkkkkkd    ',
+    '                dooooooooooood  ',
+    '                dooooooooooood  ',
+    '                dooooooooooood  ',
+    '                dooooooooooood  ',
+    '                dooooooooooood  ',
+    '                dooooooooooood  ',
+    '                dooooooooooood  ',
+    '                dddddddddddddd  ',
+    '                dkkkkkkkkkkkkd  ',
+  ],
+  chaingun: [
+    '             dkkkkd             ',
+    '             dkkkkd             ',
+    '          dmmmmmmmmmmd          ',
+    '          dmmmmmmmmmmd          ',
+    '          dmmmmmmmmmmd          ',
+    '      dmmmmmyyyyyyyymmmmmd      ',
+    '      dmmmmmmmmmmmmmmmmmmd      ',
+    '      dmmmmmyyyyyyyymmmmmd      ',
+    '      dmmmmmmmmmmmmmmmmmmd      ',
+    '      dmmmmmyyyyyyyymmmmmd      ',
+    '      dmmmmmmmmmmmmmmmmmmd      ',
+    '      dmmmmmyyyyyyyymmmmmd      ',
+    '      dmmmmmmmmmmmmmmmmmmd      ',
+    '      dmmmmmyyyyyyyymmmmmd      ',
+    '      dmmmmmmmmmmmmmmmmmmd      ',
+    '      dmmmmmyyyyyyyymmmmmd      ',
+    '      dmmmmmmmmmmmmmmmmmmd      ',
+    '      dddddddddddddddddddd      ',
+    '      dddddddddddddddddddd      ',
+    '      dkkkkkkkkkkkkkkkkkkd      ',
+  ],
+  plasma: [
+    '              dkkd              ',
+    '              dkkd              ',
+    '              dkkd              ',
+    '           dccyyyyccd           ',
+    '           dccyyyyccd           ',
+    '           dccyyyyccd           ',
+    '        dccccccccccccccd        ',
+    '        dccccccccccccccd        ',
+    '          dcyyyyyyyycd          ',
+    '          dcyyyyyyyycd          ',
+    '          dcyyyyyyyycd          ',
+    '        dccccccccccccccd        ',
+    '        dccccccccccccccd        ',
+    '          dcyyyyyyyycd          ',
+    '          dcyyyyyyyycd          ',
+    '          dcyyyyyyyycd          ',
+    '        dccccccccccccccd        ',
+    '      dccccccccccccccccccd      ',
+    '      dddddddddddddddddddd      ',
+    '      dkkkkkkkkkkkkkkkkkkd      ',
+  ],
+};
+
+/* View-model state. Everything here is in ART PIXELS, not screen pixels: the
+   gun is blitted at an integer scale, so a bob amplitude of 1.5 means 1.5 art
+   pixels however large the canvas ends up on screen. */
+var vm = {
+  gun: null,
+  bob: 0,          // walk phase, radians; advanced by ground speed
+  amp: 0,          // smoothed amplitude, eases to 0 when the player stops
+  kick: 0,          // 0..1 recoil, decayed in update()
+  flash: 0,         // seconds of muzzle flash left
+  key: ''           // identity of the last painted frame, to skip no-ops
+};
+
+var gunGridCache = {};
+function gunGrid(name) {
+  // gridFromChars, not spriteGrid: view-model rows are authored full width so
+  // they can sit off-centre. Mirroring them would force every gun symmetric.
+  if (!gunGridCache[name]) gunGridCache[name] = gridFromChars(GUN_ART[name], GUN_PAL);
+  return gunGridCache[name];
+}
+
+function paintGrid(g, grid, scale, ox, oy) {
+  for (var y = 0; y < grid.length; y++) {
+    var row = grid[y];
+    for (var x = 0; x < row.length; x++) {
+      if (!row[x]) continue;
+      g.fillStyle = row[x];
+      g.fillRect(ox + x * scale, oy + y * scale, scale, scale);
+    }
+  }
+}
+
+/* Additive bloom over the muzzle. A second authored frame per gun would double
+   the art for one 60ms effect; compositing a gradient is free, and it scales
+   with the gun instead of being baked at one resolution. */
+function muzzleFlash(g, cx, cy, scale) {
+  var r = 8 * scale;
+  var grad = g.createRadialGradient(cx, cy, 0, cx, cy, r);
+  grad.addColorStop(0, 'rgba(255,244,204,0.95)');
+  grad.addColorStop(0.35, 'rgba(255,150,40,0.5)');
+  grad.addColorStop(1, 'rgba(255,60,10,0)');
+  g.globalCompositeOperation = 'lighter';
+  g.fillStyle = grad;
+  g.fillRect(cx - r, cy - r, r * 2, r * 2);
+  g.globalCompositeOperation = 'source-over';
+}
+
+/* Doom bobs the weapon and nothing else -- no view bob, no camera roll. The
+   phase is driven by ground speed rather than by a clock so that stopping
+   stops it, and the amplitude eases instead of snapping. */
+function updateViewmodel(dt, speed) {
+  vm.bob += dt * (5 + speed * 2.4);
+  var want = speed > 0.25 ? CFG.bobAmp : 0;
+  vm.amp += (want - vm.amp) * clamp(dt * 9, 0, 1);
+  if (vm.kick > 0) vm.kick = Math.max(0, vm.kick - dt * 7);
+  if (vm.flash > 0) vm.flash -= dt;
+}
+
+function drawGun() {
+  var c = vm.gun;
+  if (!c) return;
+  // A figure-eight, which is what Doom's weapon does: sideways at the walk
+  // frequency, dipping twice per stride. Rounded to whole art pixels so the
+  // sprite never straddles a fractional boundary and shimmers.
+  var ox = Math.round(Math.sin(vm.bob) * vm.amp);
+  var oy = Math.round(-Math.abs(Math.cos(vm.bob)) * vm.amp * 0.6 + vm.kick * CFG.gunKick);
+  var flashed = vm.flash > 0;
+  var key = weapon + '|' + ox + '|' + oy + '|' + flashed;
+  if (key === vm.key) return;
+  vm.key = key;
+
+  var g = c.getContext('2d');
+  g.clearRect(0, 0, c.width, c.height);
+  var grid = gunGrid(weapon);
+  var scale = Math.max(1, Math.round(CFG.gunScale));
+  var px = Math.round((c.width - grid[0].length * scale) / 2) + ox * scale;
+  // Two rows are parked below the bottom edge on purpose: the status bar starts
+  // there, and clipping the gun against it is the point of the layout.
+  var py = c.height - (grid.length - 2) * scale + oy * scale;
+  paintGrid(g, grid, scale, px, py);
+  if (flashed) muzzleFlash(g, px + grid[0].length * scale / 2, py + scale, scale);
+}
+
+/* =====================================================================
    [15] LOOP -- fixed-step logic, variable-rate render
    ===================================================================== */
 
@@ -2458,6 +2700,7 @@ function frame(now) {
 
   updateCamera();
   updateBillboards();
+  drawGun();
   flushHUD();
   renderer.render(scene, camera);
   frames++;
@@ -2533,6 +2776,8 @@ function init() {
     return;
   }
   onResize();
+  vm.gun = document.getElementById('gun');
+  drawHitMarker();
   loadLevel(0);
   window.addEventListener('resize', onResize);
   requestAnimationFrame(frame);
@@ -2696,6 +2941,41 @@ window.__game = {
         y += LABEL;
         g2.drawImage(tex.image, 8, y, W, cells[i][1].length * scale);
         y += cells[i][1].length * scale + 6;
+      }
+      return c.toDataURL('image/png');
+    },
+    /* Contact sheet of the four view models, side by side at an integer scale.
+
+       Judging weapon art from a live screenshot is bad: the level behind it sets
+       the contrast, the HUD crops the base, and the bob offsets it. This puts all
+       four on one flat mid-grey field so the silhouettes can be compared. */
+    gunSheet: function (scale) {
+      scale = scale || 6;
+      var names = WEAPON_ORDER, GAP = 24, LABEL = 14, PAD = 8;
+      var W = 32 * scale, cells = [];
+      var H = LABEL;
+      for (var i = 0; i < names.length; i++) H += gunGrid(names[i]).length * scale + GAP;
+      var c = document.createElement('canvas');
+      c.width = PAD * 2 + W * names.length + GAP * (names.length - 1);
+      c.height = H;
+      var g2 = c.getContext('2d');
+      g2.fillStyle = '#14121a'; g2.fillRect(0, 0, c.width, c.height);
+      g2.imageSmoothingEnabled = false;
+      g2.font = '11px monospace'; g2.textBaseline = 'top';
+      for (i = 0; i < names.length; i++) {
+        var x0 = PAD + i * (W + GAP), grid = gunGrid(names[i]);
+        g2.fillStyle = '#8c7a6a';
+        g2.fillText(names[i], x0, 4);
+        // mid-grey field, not the level: the silhouette has to stand on its own
+        g2.fillStyle = '#4a4650';
+        g2.fillRect(x0, LABEL + 4, W, grid.length * scale);
+        for (var y = 0; y < grid.length; y++) {
+          for (var x = 0; x < grid[y].length; x++) {
+            if (!grid[y][x]) continue;
+            g2.fillStyle = grid[y][x];
+            g2.fillRect(x0 + x * scale, LABEL + 4 + y * scale, scale, scale);
+          }
+        }
       }
       return c.toDataURL('image/png');
     },

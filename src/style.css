@@ -42,19 +42,36 @@ html, body {
 }
 
 /* ---- pixel-art overlays ---- */
-#gun, #face {
+#gun, #face, #xh {
   image-rendering: pixelated;
   image-rendering: crisp-edges;
   pointer-events: none;
 }
 
+/* The gun canvas keeps a fixed 320x200 backing store and is never resized at
+   runtime; CSS scales it to the window. Non-integer scaling makes some art
+   pixels a hair wider than others, which is why rendering is pixelated rather
+   than smooth -- at these sizes it does not show in motion. */
 #gun {
   position: absolute;
   left: 50%;
   bottom: var(--hud-h);
   transform: translateX(-50%);
-  width: 320px;
-  height: 200px;
+  width: min(58vw, 520px);
+  height: auto;
+}
+
+/* Hit marker: four ticks at the centre of the viewport, visible for the few
+   frames after a shot connects. */
+#xh {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 56px;
+  height: 56px;
+  opacity: 0;
+  transition: opacity 120ms linear;
 }
 
 #face {

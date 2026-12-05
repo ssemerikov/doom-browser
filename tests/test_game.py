@@ -388,6 +388,53 @@ def c_dispose(page) -> None:
           f"tex drift {drift_tex}, geo drift {drift_geo}")
 
 
+# The plan budgets 40 draw calls per frame, hard cap 80. Draw calls are the one
+# cost that scales with content rather than with resolution, so this is the check
+# that stops the scene quietly growing one instanced mesh per feature.
+DC_TARGET = 40
+DC_CAP = 80
+
+
+def c_drawcalls(page) -> None:
+    """Draw calls per frame, measured on every map of the campaign.
+
+    renderer.info.render.calls is reset per render() and counts the submits of
+    the *last* frame, so it has to be sampled while the level is live. The worst
+    map is what the budget is for: a level with four wall variants costs more
+    than one with two, and the cap has to hold on the busiest map, not the
+    emptiest one.
+    """
+    trace = page.evaluate("""async () => {
+        const g = window.__game;
+        const restore = g.level.index;
+        const n = g.debug.validateMaps().length;
+        const settle = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const out = [];
+        for (let i = 0; i < n; i++) {
+            g.debug.setLevel(i);
+            await settle();
+            // Three samples, worst kept: the first frame after a level load can
+            // still be settling material state, and a single read is noise-prone.
+            let worst = 0;
+            for (let k = 0; k < 3; k++) {
+                await settle();
+                worst = Math.max(worst, g.info.drawCalls);
+            }
+            out.push({i, worst});
+        }
+        // Leave the campaign where we found it: later checks assume level 0.
+        g.debug.setLevel(restore);
+        await settle();
+        return out;
+    }""")
+    counts = [s["worst"] for s in trace]
+    worst_map = max(counts)
+    check(f"draw calls stay within budget (worst map {worst_map}, target {DC_TARGET}, cap {DC_CAP})",
+          worst_map <= DC_TARGET,
+          f"per-map: {counts}; over the target of {DC_TARGET} on "
+          f"{[s['i'] for s in trace if s['worst'] > DC_TARGET]}")
+
+
 def c_perf(page) -> None:
     """The frame rate under software rasterisation, over a few seconds of play."""
     page.evaluate("window.__game.debug.setLevel(0)")
@@ -670,6 +717,7 @@ def main() -> int:
             c_combat(page)
             c_campaign(page)
             c_dispose(page)
+            c_drawcalls(page)
             c_content(page)
             c_ai(page)
             c_perf(page)
